@@ -11,7 +11,7 @@ use foldx_md::analysis::{self, ramachandran};
 use foldx_md::chem::{assign_secondary_structure, Conformation, Peptide, Topology};
 use foldx_md::forcefield::{EnergyTerms, ForceField, ForceFieldSettings};
 use foldx_md::integrator::{self, FireSettings, MdSettings, MdSimulation, RemcSettings};
-use foldx_md::io::{CsvMetricsWriter, MetricsRow, PdbTrajectoryWriter};
+use foldx_md::io::{self as fio, CsvMetricsWriter, MetricsRow, PdbTrajectoryWriter};
 use foldx_md::math::Vec3;
 use foldx_md::FoldxError;
 
@@ -19,12 +19,19 @@ const USAGE: &str = "\
 FOLDX-MD — all-atom molecular dynamics & torsional replica-exchange protein folding engine
 
 USAGE:
-    foldx-md (--seq <SEQUENCE> | --fasta <FILE>) [OPTIONS]
+    foldx-md (--seq <SEQUENCE> | --fasta <FILE> | --pdb <FILE>) [OPTIONS]
 
 INPUT:
     --seq <SEQ>            One-letter amino-acid sequence (ACE/NME caps are added automatically)
     --fasta <FILE>         FASTA file (first record is used)
+    --pdb <FILE>           Start from PDB coordinates (capped peptide, e.g. a FOLDX-MD frame);
+                           the sequence is inferred from the residue names
+    --model <N>            PDB model to read, 1-based                             [last]
     --start <CONF>         Starting conformation: extended | helix | beta | ppii   [extended]
+
+FORCE FIELD:
+    --solvent <MODEL>      Implicit solvent: eps4r (ε = 4r, 12 Å cut-off) |
+                           gb (Generalized Born OBC2 + ACE surface term)         [eps4r]
 
 FOLDING (replica-exchange torsional Monte Carlo):
     --mc-cycles <N>        Exchange cycles (0 disables folding)                  [300]
@@ -51,6 +58,9 @@ OUTPUT:
 
 struct Options {
     sequence: String,
+    pdb: Option<PathBuf>,
+    model: Option<usize>,
+    gb: bool,
     start: Conformation,
     mc_cycles: usize,
     mc_steps: usize,
@@ -73,6 +83,9 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut o = Options {
         sequence: String::new(),
+        pdb: None,
+        model: None,
+        gb: false,
         start: Conformation::Extended,
         mc_cycles: 300,
         mc_steps: 250,
@@ -112,6 +125,15 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
                     .map_err(|e| FoldxError::new(format!("cannot read {path}: {e}")))?;
                 o.sequence = foldx_md::chem::parse_fasta(&text)?;
             }
+            "--pdb" => o.pdb = Some(PathBuf::from(value(&mut i, flag)?)),
+            "--model" => o.model = Some(num(&value(&mut i, flag)?, flag)?),
+            "--solvent" => {
+                o.gb = match value(&mut i, flag)?.as_str() {
+                    "eps4r" | "ddd" => false,
+                    "gb" | "obc" | "gbsa" => true,
+                    s => return Err(FoldxError::new(format!("unknown solvent model '{s}'"))),
+                }
+            }
             "--start" => {
                 o.start = match value(&mut i, flag)?.as_str() {
                     "extended" => Conformation::Extended,
@@ -144,8 +166,13 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
         }
         i += 1;
     }
-    if o.sequence.is_empty() {
-        return Err(FoldxError::new("a sequence is required (--seq or --fasta)"));
+    if o.sequence.is_empty() && o.pdb.is_none() {
+        return Err(FoldxError::new(
+            "a sequence is required (--seq, --fasta or --pdb)",
+        ));
+    }
+    if o.model == Some(0) {
+        return Err(FoldxError::new("--model is 1-based"));
     }
     if o.replicas == 0 || o.tmin <= 0.0 || o.tmax < o.tmin {
         return Err(FoldxError::new("invalid replica temperature ladder"));
@@ -213,11 +240,44 @@ fn remarks(phase: &str, step: u64, e: f64, ob: &Observables) -> Vec<String> {
 
 fn run(o: Options) -> Result<(), FoldxError> {
     let t0 = Instant::now();
-    let mut peptide = Peptide::build(&o.sequence, &o.start)?;
+    // Optional PDB start: infer / verify the sequence, then map coordinates onto the topology.
+    let mut sequence = o.sequence.clone();
+    let pdb_model = match &o.pdb {
+        Some(path) => {
+            let models = fio::read_pdb_file(path)?;
+            let idx = o.model.unwrap_or(models.len());
+            let model = models.get(idx - 1).cloned().ok_or_else(|| {
+                FoldxError::new(format!(
+                    "{} has only {} model(s)",
+                    path.display(),
+                    models.len()
+                ))
+            })?;
+            let pdb_seq = fio::sequence_from_model(&model)?;
+            if sequence.is_empty() {
+                sequence = pdb_seq;
+            } else if foldx_md::chem::parse_fasta(&sequence)? != pdb_seq {
+                return Err(FoldxError::new(format!(
+                    "--seq {sequence} does not match the PDB sequence {pdb_seq}"
+                )));
+            }
+            Some((path.clone(), idx, model))
+        }
+        None => None,
+    };
+    let mut peptide = Peptide::build(&sequence, &o.start)?;
     let top = peptide.topology.clone();
-    let ff = ForceField::new(&top, ForceFieldSettings::default());
+    if let Some((_, _, model)) = &pdb_model {
+        peptide.positions = fio::coordinates_for_topology(model, &top)?;
+    }
+    let settings = if o.gb {
+        ForceFieldSettings::gb_obc()
+    } else {
+        ForceFieldSettings::distance_dependent()
+    };
+    let ff = ForceField::new(&top, settings);
     let helix_ref: Vec<Vec3> = {
-        let h = Peptide::build(&o.sequence, &Conformation::AlphaHelix)?;
+        let h = Peptide::build(&sequence, &Conformation::AlphaHelix)?;
         h.topology
             .ca_indices()
             .iter()
@@ -226,6 +286,17 @@ fn run(o: Options) -> Result<(), FoldxError> {
     };
     println!("FOLDX-MD v{}", env!("CARGO_PKG_VERSION"));
     println!("  system      : {peptide}");
+    println!(
+        "  solvent     : {}",
+        if o.gb {
+            "Generalized Born OBC2 (ε_in = 1, ε_out = 78.5) + ACE non-polar, no cut-off"
+        } else {
+            "distance-dependent dielectric ε = 4r, 12 Å shifted-force cut-off"
+        }
+    );
+    if let Some((path, idx, _)) = &pdb_model {
+        println!("  input       : {} (model {idx})", path.display());
+    }
     println!(
         "  topology    : {} angles, {} torsion terms, {} impropers, {} 1-4 pairs, {} rotatable torsions",
         top.angles.len(),
@@ -424,6 +495,12 @@ fn run(o: Options) -> Result<(), FoldxError> {
     println!("\nFINAL STRUCTURE");
     println!("  E_potential  : {:.3} kcal/mol (bond {:.2}, angle {:.2}, torsion {:.2}, improper {:.2}, vdW {:.2}, elec {:.2}, 1-4 {:.2}, H-bond {:.2})",
         e.total(), e.bond, e.angle, e.dihedral, e.improper, e.vdw, e.elec, e.vdw14 + e.elec14, e.hbond);
+    if ff.gb.is_some() {
+        println!(
+            "  solvation    : GB polar {:.3}, ACE non-polar {:.3} kcal/mol",
+            e.gb_polar, e.gb_nonpolar
+        );
+    }
     println!("  DSSP         : {}", ob.dssp);
     println!(
         "  helix frac.  : {:.2}   i→i+4 H-bonds: {}",

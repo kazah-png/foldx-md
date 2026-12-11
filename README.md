@@ -78,12 +78,13 @@ Langevin dynamics, replica exchange and quaternion Kabsch alignment.
 | Builder | NeRF internal → Cartesian; 20 canonical L-amino acids + ACE/NME caps; Engh–Huber geometry; rotamer library; FASTA parser |
 | Topology | Bonds, angles, propers, impropers, 1-4 pairs, exclusions, H-bond donors/acceptors and rigid-pivot torsion sets derived automatically from the bond graph |
 | Force field | Harmonic bonds/angles, Fourier torsions (ff99SB φ/ψ), impropers, LJ 12-6, Coulomb with ε = 4r or constant ε, 12 Å shifted force, DREIDING-type H-bond |
+| Implicit solvent | Distance-dependent dielectric ε = 4r (fast) or **Generalized Born OBC2 + ACE non-polar term** with exact two-pass Born-radius forces |
 | Neighbour search | O(N) cell list → Verlet list with 2 Å skin, automatic displacement-triggered rebuilds |
 | Minimisers | FIRE (clash removal), L-BFGS (two-loop, Armijo), steepest descent |
 | Dynamics | Velocity Verlet, RATTLE on X–H bonds (2 fs), Langevin O-step thermostat, Maxwell–Boltzmann initialisation |
 | Sampling | Torsional pivot / crankshaft / χ moves, Metropolis, simulated annealing, multi-threaded parallel tempering |
 | Analysis | Quaternion Kabsch RMSD, radius of gyration, DSSP (H/G/I/E/B/T), Ramachandran basins, MolProbity-style clash audit |
-| Output | Multi-model PDB (MODEL/ATOM/TER/ENDMDL/CONECT/END, fixed columns), CSV telemetry |
+| I/O | Multi-model PDB writer (MODEL/ATOM/TER/ENDMDL/CONECT/END) and reader (restart from any frame, sequence inference), CSV telemetry |
 
 ## Usage
 
@@ -91,10 +92,12 @@ Langevin dynamics, replica exchange and quaternion Kabsch alignment.
 cargo build --release
 ./target/release/foldx-md --seq AAAAAAAAAAAA --steps 20000 --out trajectory.pdb --metrics energy.csv
 ./target/release/foldx-md --fasta peptide.fasta --mc-cycles 600 --replicas 12 --dt 2.0 --temp 310
+./target/release/foldx-md --seq AAAAAAAAAAAA --solvent gb            # Generalized Born OBC2
+./target/release/foldx-md --pdb trajectory.pdb --mc-cycles 0 --steps 50000   # continue from last frame
 ./target/release/foldx-md --help
 ```
 
-Key options: `--mc-cycles`, `--mc-steps`, `--replicas`, `--tmin`/`--tmax` (REMC); `--steps`, `--dt`
+Key options: `--solvent eps4r|gb`, `--pdb FILE [--model N]`, `--mc-cycles`, `--mc-steps`, `--replicas`, `--tmin`/`--tmax` (REMC); `--steps`, `--dt`
 (2 fs enables RATTLE), `--temp`, `--friction` (0 = NVE) (MD); `--frame-every`, `--seed`, `--start
 extended|helix|beta|ppii`.
 
@@ -115,20 +118,22 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
 
 ## Verification
 
-`cargo test --release` (≈ 20 s) runs 37 tests, including:
+`cargo test --release` (≈ 25 s) runs 50 tests, including:
 
 | Test | Criterion | Result |
 |---|---|---|
-| `test_force_gradients` | analytical vs central FD (δ = 10⁻⁶ Å), every component of every atom | max error 1.3 × 10⁻⁷ (< 10⁻⁶) kcal mol⁻¹ Å⁻¹ |
+| `test_force_gradients` | analytical vs central FD (δ = 10⁻⁶ Å), every component of every atom, ε = 4r / constant ε / GB | max error 2.1 × 10⁻⁷ (< 10⁻⁶) kcal mol⁻¹ Å⁻¹ |
 | `test_energy_drift` | 5 000-step NVE, Δt = 1 fs, \|ΔE/E₀\| < 5 × 10⁻⁴ | 6 × 10⁻⁵ (unconstrained), 8 × 10⁻⁵ (RATTLE); time reversal to 10⁻¹⁴ Å |
 | `test_kabsch_rmsd` | zero RMSD under 500 random SE(3) transforms; mirror images rejected | < 10⁻¹⁰ Å |
 | `test_helix_folding` | ACE-A₁₂-NME from φ = ψ = 180° | DSSP `HHHHHHHHHHHT`, 9 i→i+4 H-bonds, 12/12 αR, ⟨φ,ψ⟩ = (−67°, −35°), Cα-RMSD 0.26 Å |
+| `test_solvation` | GB: ion solvation, Born-radius bounds, helix preference, NVE drift, PDB restart | Lys/Glu solvated ~75 kcal/mol more than Ala; drift 1.5 × 10⁻⁵; restart ΔE 0.02 kcal/mol |
 
 ## Model scope and limitations
 
 * Polar-hydrogen / united-atom representation (CHARMM19-style charges, OPLS-UA aliphatic LJ); not a
   drop-in replacement for production all-hydrogen AMBER/CHARMM force fields.
-* Implicit solvent is the ε = 4r distance-dependent dielectric (no Generalized Born, no explicit water).
+* Implicit solvent only (ε = 4r or GB-OBC2); no explicit water. GB is evaluated over all pairs (O(N²)),
+  which is ideal for peptides and small proteins but grows quadratically with system size.
 * Non-periodic, single-chain peptides with neutral His (Nδ1-H) and charged Asp/Glu/Lys/Arg.
 * At 2 fs only X–H bonds are constrained; NVE drift there is ~10⁻³ (documented in the tests).
 

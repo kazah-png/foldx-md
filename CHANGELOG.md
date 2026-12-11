@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] — 2026-12-11
+
+### Added
+- **Generalized Born implicit solvent (OBC2)**:
+  - HCT pairwise descreening, mbondi2-style radii and the ACE non-polar surface term
+  - exact analytical forces through the Born radii (two-pass chain rule with cached dH/dr)
+  - enabled with `ForceFieldSettings::gb_obc()` or `--solvent gb`
+  - new `EnergyTerms::gb_polar` / `gb_nonpolar` fields and matching CSV columns
+- **PDB reader**: multi-model parsing, sequence inference from residue names (including HIS/CYS variants),
+  and coordinate mapping onto a topology with atom-name aliases.
+- **Restart from any frame**: `--pdb FILE [--model N]` (sequence inferred, or verified against `--seq`).
+- Tests:
+  - GB force gradients for all 20 residue types and for a charged peptide
+  - analytical Born-ion limit and HCT derivative
+  - solvation physics: ion solvation, Born-radius bounds, helix preference
+  - NVE drift with GB, and PDB round-trip / restart energy.
+
+### Changed
+- The GB pairwise loop evaluates each distance once and both descreening directions together (2× faster).
+
 ## [0.1.0] — 2026-12-11
 
 ### Added

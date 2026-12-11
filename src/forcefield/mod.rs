@@ -4,14 +4,17 @@
 //!   + Σ_{i<j} { 4ε_ij[(σ_ij/r)¹² − (σ_ij/r)⁶] + q_i q_j / (4πε₀ ε_r(r) r) }   (shifted force, r_c)
 //!   + 1-4 pairs scaled by 1/2 (LJ) and 1/1.2 (Coulomb)
 //!   + U_hb (directional backbone hydrogen bonds)
+//!   + ΔG_GB + ΔG_np (optional Generalized Born OBC2 implicit solvent)
 //!
 //! Every term returns exact analytical forces F = −∇U.
 
 pub mod bonded;
+pub mod gb;
 pub mod hbond;
 pub mod nonbonded;
 pub mod parameters;
 
+pub use gb::{GbParams, GeneralizedBorn};
 pub use nonbonded::NeighborList;
 pub use parameters::{Dielectric, ForceFieldSettings, FourierTerm, HBondParams};
 
@@ -56,9 +59,18 @@ pub struct EnergyTerms {
     pub vdw14: f64,
     pub elec14: f64,
     pub hbond: f64,
+    /// Generalized Born polar solvation free energy (0 without GB).
+    pub gb_polar: f64,
+    /// ACE non-polar (surface) solvation free energy (0 without GB).
+    pub gb_nonpolar: f64,
 }
 
 impl EnergyTerms {
+    /// Total implicit-solvent (GB polar + non-polar) contribution.
+    pub fn solvation(&self) -> f64 {
+        self.gb_polar + self.gb_nonpolar
+    }
+
     pub fn bonded(&self) -> f64 {
         let mut a = Accumulator::default();
         for x in [self.bond, self.angle, self.dihedral, self.improper] {
@@ -69,7 +81,15 @@ impl EnergyTerms {
 
     pub fn nonbonded(&self) -> f64 {
         let mut a = Accumulator::default();
-        for x in [self.vdw, self.elec, self.vdw14, self.elec14, self.hbond] {
+        for x in [
+            self.vdw,
+            self.elec,
+            self.vdw14,
+            self.elec14,
+            self.hbond,
+            self.gb_polar,
+            self.gb_nonpolar,
+        ] {
             a.add(x);
         }
         a.value()
@@ -88,6 +108,8 @@ impl EnergyTerms {
             self.vdw14,
             self.elec14,
             self.hbond,
+            self.gb_polar,
+            self.gb_nonpolar,
         ] {
             a.add(x);
         }
@@ -148,6 +170,8 @@ pub struct ForceField {
     pub excluded: Vec<Vec<usize>>,
     pub donors: Vec<HBondDonor>,
     pub acceptors: Vec<HBondAcceptor>,
+    /// Generalized Born implicit solvent (present when `settings.gb` is set).
+    pub gb: Option<GeneralizedBorn>,
 }
 
 impl ForceField {
@@ -239,6 +263,19 @@ impl ForceField {
                 );
             }
         }
+        let gb = settings.gb.map(|p| {
+            GeneralizedBorn::new(
+                p,
+                charges.clone(),
+                (0..top.n_atoms())
+                    .map(|i| parameters::gb_radius(top, i))
+                    .collect(),
+                top.atoms
+                    .iter()
+                    .map(|a| parameters::gb_scale(a.ty))
+                    .collect(),
+            )
+        });
         Self {
             settings,
             bonds,
@@ -246,6 +283,7 @@ impl ForceField {
             propers,
             impropers,
             pairs14,
+            gb,
             lj_type,
             n_lj_types: nt,
             lj_table,
@@ -275,7 +313,17 @@ impl ForceField {
         nonbonded::compute_nonbonded(self, pos, nl, forces, &mut e);
         nonbonded::compute_pairs14(self, pos, forces, &mut e);
         hbond::compute_hbonds(self, pos, forces, &mut e);
+        if let Some(gb) = &self.gb {
+            let (polar, nonpolar) = gb.compute(pos, forces);
+            e.gb_polar = polar;
+            e.gb_nonpolar = nonpolar;
+        }
         e
+    }
+
+    /// Effective Born radii of the current conformation (`None` without GB).
+    pub fn born_radii(&self, pos: &[Vec3]) -> Option<Vec<f64>> {
+        self.gb.as_ref().map(|gb| gb.born_radii(pos).0)
     }
 
     /// Energy only (forces computed into a scratch buffer).

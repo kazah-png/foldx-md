@@ -121,6 +121,38 @@ fn hairpin_with_short_cutoff_crossing_atoms() {
 }
 
 #[test]
+fn all_twenty_amino_acids_generalized_born() {
+    // GB-OBC2: forces depend on positions directly and through every Born radius.
+    let (p, ff) = prepare(
+        "ACDEFGHIKLMNPQRSTVWY",
+        Conformation::AlphaHelix,
+        ForceFieldSettings::gb_obc(),
+        17,
+    );
+    let mut nl = ff.neighbor_list();
+    let e = ff.energy(&p.positions, &mut nl);
+    println!(
+        "  GB terms: polar = {:.3}, non-polar = {:.3}",
+        e.gb_polar, e.gb_nonpolar
+    );
+    assert!(e.gb_polar < -10.0 && e.gb_nonpolar > 0.0);
+    let (err, _, _) = check(&p, &ff);
+    assert!(err < TOL, "max force error {err:e} exceeds {TOL:e}");
+}
+
+#[test]
+fn charged_peptide_generalized_born_extended() {
+    let (p, ff) = prepare(
+        "KEKRDEKR",
+        Conformation::Extended,
+        ForceFieldSettings::gb_obc(),
+        19,
+    );
+    let (err, _, _) = check(&p, &ff);
+    assert!(err < TOL, "max force error {err:e} exceeds {TOL:e}");
+}
+
+#[test]
 fn net_force_and_torque_vanish() {
     // Translational and rotational invariance of U ⇒ ΣF = 0 and Σ r×F = 0.
     let (p, ff) = prepare(

@@ -120,7 +120,74 @@ where R = |N···O|, θ = ∠N–H···O, $D_{hb} = 2.5$ kcal/mol, $R_{hb} = 2
 $S(x) = 1 - 10x^3 + 15x^4 - 6x^5$ with $x = (R - 4.5)/(5.5 - 4.5)$, a C² switch. The cos⁴ factor and
 its first three derivatives vanish at θ = 90°, so the potential is smooth everywhere.
 
-### 2.5 Numerical accuracy
+### 2.5 Generalized Born implicit solvent (optional, `--solvent gb`)
+
+Selecting GB switches the Coulomb term to vacuum (ε = 1) and removes the cut-off: the non-bonded
+list then covers all pairs, and 999 Å acts as an infinite cut-off. Truncating only the Coulomb part
+would leave unscreened GB interactions at long range. Two solvation terms are added, as in AMBER
+`igb=5` and OpenMM `GBSAOBCForce`.
+
+**Polar term** (Still et al. 1990), summed over all ordered pairs including i = j:
+
+$$
+\Delta G_{\text{pol}} = -\frac{k_C}{2}\left(\frac{1}{\varepsilon_{\text{in}}} - \frac{1}{\varepsilon_{\text{out}}}\right)
+\sum_{i}\sum_{j}\frac{q_iq_j}{f_{GB}(r_{ij})},\qquad
+f_{GB} = \sqrt{r^2 + R_iR_j\,e^{-r^2/4R_iR_j}}
+$$
+
+with ε_in = 1 and ε_out = 78.5. The i = j terms are Born self-energies (f_GB = R_i).
+
+**Effective Born radii** (OBC2: α = 1.0, β = 0.8, γ = 4.85, dielectric offset 0.09 Å,
+ρ̃ = ρ − 0.09):
+
+$$
+\frac{1}{R_i} = \frac{1}{\tilde\rho_i} - \frac{\tanh(\alpha\psi_i - \beta\psi_i^2 + \gamma\psi_i^3)}{\rho_i},\qquad
+\psi_i = \tilde\rho_i \sum_{j\ne i} H(r_{ij}, \tilde\rho_i, s_j\tilde\rho_j)
+$$
+
+H is the Hawkins–Cramer–Truhlar pairwise descreening integral. With L = max(ρ̃_i, |r − sr|) and
+U = r + sr:
+
+$$
+H = \tfrac12\left[\frac1L - \frac1U + \frac r4\left(\frac1{U^2} - \frac1{L^2}\right) + \frac1{2r}\ln\frac LU + \frac{sr^2}{4r}\left(\frac1{L^2} - \frac1{U^2}\right)\right]
+$$
+
+plus 2(1/ρ̃_i − 1/L) when atom i lies inside the descreening sphere of j, and H = 0 when
+ρ̃_i ≥ r + sr.
+
+**Intrinsic radii ρ** (mbondi2-style): N 1.55, H on N 1.3, H on O 1.2, sp² C 1.7, aromatic CH 1.8,
+united CHₓ 1.9, O 1.5, S 1.8 Å. **HCT scale factors s**: H 0.85, C 0.72, N 0.79, O 0.85, S 0.96.
+
+**Non-polar term** (ACE approximation, γ_sa = 0.0054 kcal mol⁻¹ Å⁻², probe radius 1.4 Å):
+
+$$
+\Delta G_{\text{np}} = \sum_i 4\pi\gamma_{sa}\,(\tilde\rho_i + 1.4)^2\left(\frac{\tilde\rho_i}{R_i}\right)^6
+$$
+
+**Exact forces.** U depends on the positions directly, through f_GB, and indirectly, through every
+Born radius, so the gradient is evaluated in two passes:
+
+1. The first pass accumulates the direct forces and ∂E/∂R_i, using
+   ∂f/∂R_i = R_j e^{−D}(1 + D)/2f with D = r²/4R_iR_j, the self term −½k′q²/R² and the ACE term −6E_np/R.
+2. The second pass applies ∂E/∂R_i · ∂R_i/∂I_i · dH/dr along every descreening pair. The dH/dr values
+   are cached from the Born-radius pass, so the HCT integrals are never re-evaluated.
+
+The cost is O(N²): about 0.2 ms per evaluation for ACE-A₁₂-NME, roughly 5× the ε = 4r model.
+
+**Validation.**
+
+| Check | Result |
+|---|---|
+| Isolated ion vs the analytical Born formula | exact (10⁻¹²) |
+| Two distant ions vs screened Coulomb | agree |
+| Forces vs central finite differences, all 20 residue types | 2 × 10⁻⁷ kcal mol⁻¹ Å⁻¹ |
+| NVE drift, 1 fs | 1.5 × 10⁻⁵ |
+
+For ACE-A₁₂-NME, GB solvates the extended chain better than the helix (−86 vs −56 kcal/mol), but
+intramolecular H-bonds and electrostatics still make the helix the global minimum (−166 vs −114 kcal/mol).
+The charged side chains of Lys and Glu are solvated about 75 kcal/mol more strongly than Ala.
+
+### 2.6 Numerical accuracy
 
 All energy sums use Neumaier compensated summation, so U is accurate to about 1 ulp of |U|. This is what
 lets a central finite difference with δ = 10⁻⁶ Å resolve force errors well below 10⁻⁶ kcal mol⁻¹ Å⁻¹.

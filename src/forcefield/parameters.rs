@@ -9,6 +9,7 @@
 //!   ff99SB C–N–Cα–C / N–Cα–C–N Fourier series.
 //! * **Lennard-Jones** parameters: AMBER for polar atoms, OPLS-UA for united-atom carbons and S.
 
+use super::gb::GbParams;
 use crate::chem::amino_acids::AtomType;
 use crate::chem::polypeptide::Topology;
 
@@ -235,6 +236,8 @@ pub struct ForceFieldSettings {
     pub scale14_elec: f64,
     pub hbond: HBondParams,
     pub use_hbond: bool,
+    /// Generalized Born (OBC2) implicit solvent; `None` uses the dielectric model alone.
+    pub gb: Option<GbParams>,
 }
 
 impl Default for ForceFieldSettings {
@@ -247,6 +250,66 @@ impl Default for ForceFieldSettings {
             scale14_elec: 1.0 / 1.2,
             hbond: HBondParams::default(),
             use_hbond: true,
+            gb: None,
         }
+    }
+}
+
+/// Effectively infinite cut-off (Å) used with Generalized Born, whose solvation term is evaluated
+/// over all pairs: truncating only the Coulomb part would leave unscreened GB interactions at
+/// long range.
+pub const NO_CUTOFF: f64 = 999.0;
+
+impl ForceFieldSettings {
+    /// Distance-dependent dielectric ε = 4r with a 12 Å shifted-force cut-off (default; fastest).
+    pub fn distance_dependent() -> Self {
+        Self::default()
+    }
+
+    /// Generalized Born OBC2 + ACE non-polar term, vacuum Coulomb (ε = 1), no cut-off.
+    pub fn gb_obc() -> Self {
+        Self {
+            cutoff: NO_CUTOFF,
+            skin: 2.0,
+            dielectric: Dielectric::Constant(1.0),
+            gb: Some(GbParams::default()),
+            ..Self::default()
+        }
+    }
+}
+
+/// Intrinsic Generalized Born radius ρ (Å): mbondi2-style values; united-atom carbons are
+/// enlarged to account for their implicit hydrogens, and amide/amine H (1.3 Å) are distinguished
+/// from hydroxyl H (1.2 Å).
+pub fn gb_radius(top: &Topology, atom: usize) -> f64 {
+    match top.atoms[atom].ty {
+        AtomType::N | AtomType::N3 => 1.55,
+        AtomType::H => {
+            let on_n = top.adjacency[atom]
+                .iter()
+                .any(|&j| top.atoms[j].ty.element() == crate::chem::Element::N);
+            if on_n {
+                1.3
+            } else {
+                1.2
+            }
+        }
+        AtomType::C => 1.7,
+        AtomType::CR1 => 1.8,
+        AtomType::CH1 | AtomType::CH2 | AtomType::CH3 => 1.9,
+        AtomType::O | AtomType::O2 | AtomType::OH => 1.5,
+        AtomType::S => 1.8,
+    }
+}
+
+/// HCT descreening scale factor by element (Hawkins, Cramer & Truhlar 1996).
+pub fn gb_scale(ty: AtomType) -> f64 {
+    use crate::chem::Element;
+    match ty.element() {
+        Element::H => 0.85,
+        Element::C => 0.72,
+        Element::N => 0.79,
+        Element::O => 0.85,
+        Element::S => 0.96,
     }
 }

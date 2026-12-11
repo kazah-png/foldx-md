@@ -129,13 +129,29 @@ N = | Sxx+Syy+Szz   Syz−Szy       Szx−Sxz       Sxy−Syx     |
 
 The radius of gyration is R_g = √(Σ w_i |r_i − r_c|² / Σ w_i), unweighted or mass-weighted.
 
-## 6. Reproducibility and numerics
+## 6. PDB input and restarts
+
+`foldx-md --pdb FILE [--model N]` restarts from any frame of a FOLDX-MD trajectory, or from any capped
+peptide written by another program.
+
+* **Parsing**: ATOM and HETATM records are read with fixed PDB columns, and MODEL/ENDMDL blocks are
+  respected. Without MODEL records, the whole file is treated as one model.
+* **Residues**: a new residue starts whenever the chain, residue number or insertion code changes.
+* **Sequence**: inferred from the residue names. ACE/NME caps, water and ions are skipped;
+  HID/HIE/HIP/HSD/HSE/HSP map to His and CYX/CYM to Cys.
+* **Coordinates**: mapped onto the topology by residue order and atom name, with a few aliases
+  (H/HN/H1 for the amide H, C/CA for the NME methyl carbon). Extra atoms, such as the non-polar hydrogens
+  of an all-hydrogen model, are ignored. Missing atoms produce an explicit error listing the first ten.
+* **Equilibrium geometry**: always taken from the ideal NeRF-built reference, not from the input file,
+  so a strained input relaxes towards the force-field geometry.
+
+## 7. Reproducibility and numerics
 
 * All randomness (velocities, thermostat noise, MC proposals, Metropolis tests, replica swaps) comes from
   `ChaCha8Rng` streams seeded from `--seed`.
 * Energies use Neumaier compensated summation.
 * Analytical gradients are verified against central differences (δ = 10⁻⁶ Å) for every atom and Cartesian
-  component, across all 20 residue types, both dielectric models and a short (6 Å) cut-off; the maximum
-  error is 1.3 × 10⁻⁷ kcal mol⁻¹ Å⁻¹.
+  component, across all 20 residue types, both dielectric models, Generalized Born and a short (6 Å)
+  cut-off; the maximum error is 2.1 × 10⁻⁷ kcal mol⁻¹ Å⁻¹.
 * The code is portable Rust compiled at `opt-level = 3` with thin LTO. No hand-written SIMD intrinsics are
   used; the compiler auto-vectorises the inner kernels.

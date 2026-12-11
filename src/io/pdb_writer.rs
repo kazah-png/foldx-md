@@ -192,7 +192,7 @@ impl CsvMetricsWriter<BufWriter<File>> {
 }
 
 impl<W: Write> CsvMetricsWriter<W> {
-    pub const HEADER: &'static str = "phase,step,time_ps,temperature_K,E_potential,E_kinetic,E_total,E_bond,E_angle,E_dihedral,E_improper,E_vdw,E_elec,E_vdw14,E_elec14,E_hbond,Rg_A,RMSD_helix_A,helix_fraction,hbonds_i_i4";
+    pub const HEADER: &'static str = "phase,step,time_ps,temperature_K,E_potential,E_kinetic,E_total,E_bond,E_angle,E_dihedral,E_improper,E_vdw,E_elec,E_vdw14,E_elec14,E_hbond,E_gb_polar,E_gb_nonpolar,Rg_A,RMSD_helix_A,helix_fraction,hbonds_i_i4";
 
     pub fn new(mut out: W) -> io::Result<Self> {
         writeln!(out, "{}", Self::HEADER)?;
@@ -204,7 +204,7 @@ impl<W: Write> CsvMetricsWriter<W> {
         let ep = t.total();
         writeln!(
             self.out,
-            "{},{},{:.4},{:.2},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{}",
+            "{},{},{:.4},{:.2},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.4},{:.4},{:.4},{}",
             r.phase,
             r.step,
             r.time_ps,
@@ -221,6 +221,8 @@ impl<W: Write> CsvMetricsWriter<W> {
             t.vdw14,
             t.elec14,
             t.hbond,
+            t.gb_polar,
+            t.gb_nonpolar,
             r.rg,
             r.rmsd_helix,
             r.helix_fraction,
