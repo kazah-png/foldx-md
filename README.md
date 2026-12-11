@@ -1,6 +1,18 @@
-# FOLDX-MD
+<p align="center">
+  <img src="assets/icon.svg" width="112" alt="FOLDX-MD logo: an alpha-helix ribbon"/>
+</p>
 
-**All-atom molecular dynamics & torsional replica-exchange Monte Carlo protein folding engine, written from scratch in Rust.**
+<h1 align="center">FOLDX-MD</h1>
+
+<p align="center">
+  <b>All-atom molecular dynamics & torsional replica-exchange Monte Carlo protein folding engine, written from scratch in Rust.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/kazah-png/foldx-md/actions/workflows/ci.yml"><img src="https://github.com/kazah-png/foldx-md/actions/workflows/ci.yml/badge.svg" alt="CI"/></a>
+  <img src="https://img.shields.io/badge/rust-1.75%2B-orange?logo=rust" alt="Rust 1.75+"/>
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"/>
+</p>
 
 FOLDX-MD builds a complete three-dimensional polypeptide (ACE-capped, NME-capped) from a one-letter
 sequence or FASTA file, parameterises it with an AMBER/CHARMM-style empirical force field in a
