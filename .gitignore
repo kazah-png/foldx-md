@@ -1,0 +1,16 @@
+# Build artefacts
+/target/
+**/*.rs.bk
+
+# Simulation outputs (regenerate with `cargo run --release -- ...`)
+*.pdb
+*.csv
+*.dcd
+*.xtc
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

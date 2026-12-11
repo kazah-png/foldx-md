@@ -1,0 +1,29 @@
+[package]
+name = "foldx-md"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "MIT"
+description = "All-atom (polar-hydrogen) molecular dynamics and torsional replica-exchange Monte Carlo protein folding engine, written from scratch in Rust."
+readme = "README.md"
+keywords = ["molecular-dynamics", "protein-folding", "monte-carlo", "biophysics", "force-field"]
+categories = ["science", "simulation"]
+
+[lib]
+name = "foldx_md"
+path = "src/lib.rs"
+
+[[bin]]
+name = "foldx-md"
+path = "src/main.rs"
+
+[dependencies]
+# Only a deterministic PRNG is pulled in; all chemistry, physics and numerics are implemented in-tree.
+rand = "0.8"
+rand_chacha = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false

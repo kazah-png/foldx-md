@@ -1,0 +1,141 @@
+# FOLDX-MD algorithms
+
+## 1. Verlet neighbour lists with a cell-list build
+
+* The list stores every non-excluded pair with r < r_c + skin (r_c = 12 Å, skin = 2 Å).
+* **Build (O(N))**: atoms are binned into cubic cells of edge ≥ r_c + skin over the bounding box (non-periodic).
+  Each unordered pair of neighbouring cells is visited once. The edge is enlarged when needed, so the grid
+  never exceeds about 8 cells per atom.
+* **Exclusion test**: excluded partners are at most a few bonds apart, so they are close in index space.
+  Pairs whose index separation exceeds the largest excluded separation skip the per-atom sorted
+  exclusion lookup entirely.
+* **Rebuild criterion**: the list is rebuilt as soon as any atom has moved more than skin/2 since the last
+  build. This guarantees that no pair can enter the cut-off sphere unseen, so results are identical to an
+  all-pairs sum.
+* Cell buffers are reused across builds, which avoids allocator contention when replicas run in parallel.
+* Monte Carlo pivot moves displace many atoms, so the same criterion simply triggers rebuilds as needed;
+  correctness never depends on the caller.
+
+## 2. Energy minimisation
+
+### FIRE (Fast Inertial Relaxation Engine)
+
+Damped dynamics with unit masses (Bitzek et al. 2006, with FIRE 2.0 corrections):
+
+```
+v ← v + Δt F                                   (semi-implicit Euler)
+v ← (1 − α) v + α |v| F̂                         (steer velocity towards the force)
+if P = F·v > 0 for more than N_min steps:  Δt ← min(1.1 Δt, Δt_max),  α ← 0.99 α
+if P ≤ 0:  x ← x − Δt v / 2,  v ← 0,  Δt ← Δt / 2,  α ← α_start
+```
+
+* The per-step displacement is capped at 0.1 Å by rescaling the velocity itself, so momentum stays
+  bounded even when overlapping atoms produce forces of 10¹⁰ kcal mol⁻¹ Å⁻¹.
+* Non-finite trial steps are rejected: the coordinates are restored, the velocities quenched and Δt halved.
+* Parameters: Δt₀ = 0.01, Δt_max = 0.05 (stability limit of the stiffest bond with m = 1),
+  N_min = 5, α_start = 0.1, |F|max tolerance = 1 kcal mol⁻¹ Å⁻¹.
+
+### L-BFGS
+
+* Limited-memory BFGS with m = 10 correction pairs and the two-loop recursion.
+* Initial Hessian scaling γ = sᵀy / yᵀy.
+* Each step is capped at 0.2 Å per atom.
+* Armijo backtracking line search (c₁ = 10⁻⁴).
+* The history is reset if the direction is not a descent direction or the line search fails.
+* Used for tight refinement (|F|max < 0.05 kcal mol⁻¹ Å⁻¹).
+
+### Steepest descent
+
+Fixed direction F/|F|max with an adaptive step: ×1.2 on success, ×0.5 on failure.
+
+## 3. Molecular dynamics: Velocity Verlet + RATTLE + Langevin
+
+The integrator applies the splitting B A B O, then repeats:
+
+```
+B  v ← v + (Δt/2) a(x)
+A  x ← x + Δt v ;  SHAKE(x) ;  v ← (x − x_old)/Δt
+   a ← F(x)/m · 4.184×10⁻⁴   (Å fs⁻², with F in kcal mol⁻¹ Å⁻¹ and m in amu)
+B  v ← v + (Δt/2) a ;  RATTLE_v
+O  v ← c₁ v + c₂ √(k_B T/m) ξ ;  RATTLE_v      (c₁ = e^{−γΔt}, c₂ = √(1 − c₁²))
+```
+
+* **SHAKE**: iterative correction along the previous-step bond vector,
+  g = (d₀² − r²) / (2 r·r_old (1/m_i + 1/m_j)), with relative tolerance 10⁻¹².
+* **RATTLE velocity stage**: removes the relative velocity along each constrained bond,
+  k = r·Δv / (d₀² (1/m_i + 1/m_j)).
+* With γ = 0 the scheme is exactly the time-reversible, symplectic RATTLE / Velocity Verlet integrator.
+  Reversing all velocities after 200 steps recovers the initial coordinates to 10⁻¹⁴ Å.
+* **Initial velocities**: drawn from Maxwell–Boltzmann (Box–Muller on a seeded ChaCha8 stream). Centre-of-mass
+  momentum is removed, constraint components are projected out, and velocities are rescaled to the exact
+  target temperature.
+* **Temperature**: T = 2K / (N_df k_B), with N_df = 3N − N_constraints − 3.
+
+**Energy conservation (ACE-A₁₂-NME, 300 K, 5 000 steps)**: drift is measured as |⟨E⟩_last 10 % − ⟨E⟩_first 10 %| / |E₀|.
+
+| Δt | Constraints | Drift |
+|---|---|---|
+| 1 fs | none | 6 × 10⁻⁵ |
+| 1 fs | RATTLE on X–H | 8 × 10⁻⁵ |
+| 2 fs | RATTLE on X–H | ≈ 10⁻³ |
+
+At 2 fs the C=O stretch and the X–H bends are still integrated explicitly.
+
+## 4. Torsion-space Monte Carlo and replica exchange
+
+All proposals are symmetric, so the Metropolis rule min{1, e^{−βΔU}} satisfies detailed balance.
+
+| Move | p | Proposal |
+|---|---|---|
+| crankshaft | 0.30 | ψ_i += δ, φ_{i+1} −= δ with δ ~ U(−Δ, Δ). The nearly parallel axes give a local peptide-plane flip. |
+| side chain | 0.15 | one χ_k += U(−π, π) |
+| global pivot | 0.05 | one φ/ψ += U(−π, π) |
+| local pivot | 0.50 | one φ/ψ += U(−Δ, Δ) |
+
+* Every rotation rotates the smaller side of the chain rigidly, so covalent geometry is preserved exactly.
+* Δ rises linearly from 12° at T_min to 35° at T_max. It is fixed per replica, so detailed balance holds.
+
+**Parallel tempering**: the ladder is geometric, T_k = T_min (T_max/T_min)^{k/(n−1)}, by default 8 replicas
+from 280 to 450 K.
+
+* After every cycle of `steps_per_cycle` moves per replica, neighbouring pairs (alternating even/odd)
+  attempt a swap with probability min{1, exp[(β_i − β_j)(E_i − E_j)]}.
+* Replicas propagate concurrently on scoped OS threads. Every random stream derives from a single seed,
+  so a run is bit-reproducible regardless of thread scheduling.
+* For ACE-A₁₂-NME, swap acceptance is 0.7–0.9 and move acceptance 0.38–0.60. The fully extended chain
+  reaches a complete α-helix (12/12 αR, Cα-RMSD 0.26 Å) within about 40 000 moves per replica.
+
+**Simulated annealing** is also provided: a geometric T schedule in 100 blocks, with the step width shrinking
+from Δ_max to Δ_min.
+
+## 5. Kabsch alignment via quaternions (Horn / Davenport q-method)
+
+For centred point sets x (mobile) and y (target), form S_ab = Σ x_a y_b and the symmetric key matrix
+
+```
+N = | Sxx+Syy+Szz   Syz−Szy       Szx−Sxz       Sxy−Syx     |
+    | Syz−Szy       Sxx−Syy−Szz   Sxy+Syx       Szx+Sxz     |
+    | Szx−Sxz       Sxy+Syx      −Sxx+Syy−Szz   Syz+Szy     |
+    | Sxy−Syx       Szx+Sxz       Syz+Szy      −Sxx−Syy+Szz |
+```
+
+* The optimal rotation is the unit quaternion q that maximises qᵀNq, i.e. the eigenvector of N's largest
+  eigenvalue. It is found with cyclic Jacobi rotations, which are unconditionally stable for symmetric
+  matrices.
+* q is converted to a proper rotation matrix, so reflections are impossible: mirror-image helices do not
+  superimpose.
+* The RMSD is evaluated explicitly after applying the rotation, rather than from λ_max, to avoid catastrophic
+  cancellation. Arbitrary SE(3) transforms therefore yield RMSD < 10⁻¹⁰ Å.
+
+The radius of gyration is R_g = √(Σ w_i |r_i − r_c|² / Σ w_i), unweighted or mass-weighted.
+
+## 6. Reproducibility and numerics
+
+* All randomness (velocities, thermostat noise, MC proposals, Metropolis tests, replica swaps) comes from
+  `ChaCha8Rng` streams seeded from `--seed`.
+* Energies use Neumaier compensated summation.
+* Analytical gradients are verified against central differences (δ = 10⁻⁶ Å) for every atom and Cartesian
+  component, across all 20 residue types, both dielectric models and a short (6 Å) cut-off; the maximum
+  error is 1.3 × 10⁻⁷ kcal mol⁻¹ Å⁻¹.
+* The code is portable Rust compiled at `opt-level = 3` with thin LTO. No hand-written SIMD intrinsics are
+  used; the compiler auto-vectorises the inner kernels.
