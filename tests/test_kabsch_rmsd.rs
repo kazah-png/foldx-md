@@ -51,10 +51,10 @@ fn zero_rmsd_under_random_rigid_transformations() {
         // The recovered rotation is the inverse of the applied one.
         let s = superpose(&moved, &ca);
         let id = s.rotation * r;
-        for a in 0..3 {
-            for b in 0..3 {
+        for (a, row) in id.m.iter().enumerate() {
+            for (b, &v) in row.iter().enumerate() {
                 let e = if a == b { 1.0 } else { 0.0 };
-                assert!((id.m[a][b] - e).abs() < 1e-9);
+                assert!((v - e).abs() < 1e-9);
             }
         }
     }

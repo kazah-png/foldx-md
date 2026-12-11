@@ -6,6 +6,8 @@
 //! ideal α-helix below 1 Å, no steric clashes, and an energy within a few kcal/mol of the
 //! minimised ideal helix.
 
+#![allow(clippy::needless_range_loop)]
+
 use foldx_md::analysis::{kabsch_rmsd, ramachandran, steric_clashes, summarize};
 use foldx_md::chem::{assign_secondary_structure, Conformation, Peptide};
 use foldx_md::forcefield::{ForceField, ForceFieldSettings};

@@ -1,6 +1,8 @@
 //! Analytical forces F = −∇U versus central finite differences
 //! −[U(r + δê) − U(r − δê)] / 2δ with δ = 10⁻⁶ Å, for every Cartesian component of every atom.
 
+#![allow(clippy::needless_range_loop)]
+
 use foldx_md::chem::{Conformation, Peptide};
 use foldx_md::forcefield::{Dielectric, ForceField, ForceFieldSettings};
 use foldx_md::integrator::{fire, FireSettings};

@@ -4,6 +4,8 @@
 //! 10 % of the trajectory (which removes the bounded O(Δt²) shadow-Hamiltonian oscillation that
 //! every symplectic integrator exhibits), relative to |E₀|; we also fit a linear trend.
 
+#![allow(clippy::needless_range_loop)]
+
 use foldx_md::chem::{Conformation, Peptide};
 use foldx_md::forcefield::{ForceField, ForceFieldSettings};
 use foldx_md::integrator::{lbfgs, MdSettings, MdSimulation};
