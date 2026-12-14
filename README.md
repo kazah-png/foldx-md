@@ -14,6 +14,11 @@
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT"/>
 </p>
 
+<p align="center">
+  <img src="docs/img/folding.svg" width="860" alt="Animation: Ace-Ala12-Nme folds from a fully extended chain into an alpha-helix during replica-exchange Monte Carlo, then fluctuates in Langevin MD at 300 K"/>
+  <br/><sub>A real FOLDX-MD run, rendered frame by frame from the engine's own coordinates (seed 2024): build → FIRE → replica-exchange MC → L-BFGS → Langevin MD.</sub>
+</p>
+
 FOLDX-MD builds a complete three-dimensional polypeptide (ACE-capped, NME-capped) from a one-letter
 sequence or FASTA file, parameterises it with an AMBER/CHARMM-style empirical force field in a
 polar-hydrogen (united-atom) representation, removes clashes with FIRE, searches conformational space
@@ -28,12 +33,44 @@ ChaCha8 PRNG (`rand`, `rand_chacha`) for bit-reproducible trajectories.
 $ cargo run --release -- --seq AAAAAAAAAAAA --steps 20000 --out trajectory.pdb --metrics energy.csv
 
 [1] build        E =      161.270 kcal/mol   Rg = 12.59 Å   DSSP ------------
-[2] FIRE         E =       70.913 kcal/mol   |F|max = 0.993  (140 steps, converged = true)
-[3] REMC         E_best =    11.408 kcal/mol   8 replicas 280-450 K, 600000 moves in 8.3 s
-[4] L-BFGS       E =       -3.076 kcal/mol   |F|max = 0.0477  (458 steps)   DSSP HHHHHHHHHHHT
-[5] Langevin MD  20000 steps × 1 fs = 20.0 ps at 300 K  (<T> = 300.9 K, 1588 ns/day)
-  Ramachandran : αR 12/12   <φ,ψ>_αR = (-66.6°, -28.2°)   steric clashes: 0
+[2] packing      E =      161.270 kcal/mol   (0 rotamer changes in 1 sweeps)
+[3] FIRE         E =       70.913 kcal/mol   |F|max = 0.993  (140 steps, converged = true)
+[4] REMC         E_best =    11.408 kcal/mol   8 replicas 280-450 K, 600000 moves in 5.20 s
+[5] L-BFGS       E =       -3.076 kcal/mol   |F|max = 0.0477  (458 steps)   DSSP HHHHHHHHHHHT
+[6] equilibrate  5000 steps: heat 50 → 300 K, hold <T> = 291.9 K  (0.22 s)
+[7] Langevin MD  20000 steps × 1 fs = 20.0 ps at 300 K  (<T> = 298.3 K, 2027.0 ns/day, 202 nlist builds)
+  Ramachandran : αR 12/12  β 0  PPII 0  αL 0  other 0   <φ,ψ>_αR = (-76.2°, -30.5°)
 ```
+
+## Gallery
+
+Every figure below is computed by the engine and drawn as plain SVG by
+[`examples/figures.rs`](examples/figures.rs), with no plotting or chemistry crates. Regenerate all of them (≈ 25 s) with:
+
+```bash
+cargo run --release --example figures        # writes docs/img/*.svg
+```
+
+**Folding pipeline.** From an extended chain to a helix: a nucleus forms within about ten REMC cycles,
+then propagates. Each panel shows E, Rg, helix content and i→i+4 H-bonds.
+
+<p align="center"><img src="docs/img/folding_stages.svg" width="100%" alt="Four panels: extended chain, REMC nucleation, refined helix, helix after 20 ps of MD, each with a DSSP strip"/></p>
+
+**Replica-exchange trajectory.** Energy, Cα-RMSD to an ideal α-helix and the per-residue DSSP
+assignment of the 280 K replica across 300 exchange cycles.
+
+<p align="center"><img src="docs/img/remc_trace.svg" width="100%" alt="REMC energy, RMSD and DSSP heat map versus exchange cycle"/></p>
+
+<table>
+<tr>
+<td width="42%"><img src="docs/img/ramachandran.svg" alt="Ramachandran map: residues move from the extended corner to the alpha-R basin"/></td>
+<td><img src="docs/img/hairpin.svg" alt="trpzip2 beta-hairpin with cross-strand hydrogen bonds and its RMSD and strand fraction during GB MD"/></td>
+</tr>
+<tr>
+<td><sub><b>Ramachandran map.</b> All residues start at φ = ψ = 180° and end in the αR basin. The cloud shows the 20 ps MD ensemble at 300 K.</sub></td>
+<td><sub><b>trpzip2 β-hairpin</b> (template + rotamer packing, GB OBC2). The hairpin keeps 6 cross-strand H-bonds and stays below 1.5 Å Cα-RMSD over 10 ps of MD. See <a href="#model-scope-and-limitations">limitations</a>: the hairpin does not fold de novo.</sub></td>
+</tr>
+</table>
 
 ## Physics
 
@@ -133,6 +170,12 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
 | `test_parallel` | chunked parallel kernels vs serial (GB and ε = 4r), reproducibility, FD spot check | identical energies; max ΔF 2 × 10⁻¹¹; bit-reproducible |
 | `test_thermostat` | heating ramp, then 20 ps of Langevin production at 300 K | production ⟨T⟩ = 298.9 K (vs 150 K without equilibration) |
 | `test_hairpin` | hairpin template, rotamer packing, trpzip2 GB dynamics | DSSP `EEEEETTEEEEE` with 6 cross-strand H-bonds; trpzip2 clashes 134 → 9 before minimisation; hairpin stable for 10 ps |
+
+<p align="center"><img src="docs/img/force_gradients.svg" width="100%" alt="Parity plot of analytical versus finite-difference forces and histogram of their differences, all below 1e-6"/></p>
+
+<p align="center"><img src="docs/img/nve_conservation.svg" width="100%" alt="NVE total, potential and kinetic energy over 5000 steps, and the relative total-energy deviation"/></p>
+
+<p align="center"><img src="docs/img/parallel_scaling.svg" width="100%" alt="Bar chart: serial versus 12-thread Generalized Born evaluation time for 100, 200 and 300 residues"/></p>
 
 ## Model scope and limitations
 
