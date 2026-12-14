@@ -4,6 +4,26 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] — 2026-12-14
+
+### Added
+- **Deterministic parallel kernels** (`src/parallel.rs`):
+  - scoped threads over a fixed number of chunks (16), with results reduced in chunk order, so output is bit-identical for any thread count
+  - used for the non-bonded pair loop (above 120k pairs) and for both Generalized Born passes
+  - the thread count comes from the `FOLDX_THREADS` environment variable; `ForceFieldSettings::parallel` turns parallelism on or off
+  - GB speedup: 200 residues 211 → 42 ms per evaluation
+- **Heating / equilibration** before production: `MdSimulation::equilibrate` ramps the Langevin target temperature, then holds it. CLI: `--equil N` (default 5000); CSV phase `equil`.
+- **Side-chain packer** (`integrator::pack_side_chains`): greedy rotamer sweeps with χ1/χ2 offsets. Runs automatically on built structures. On trpzip2, clashes go from 134 to 9.
+- **β-hairpin template**: `Conformation::BetaHairpin` (type I′ turn), CLI `--start hairpin`.
+- Tests: parallel vs serial equivalence (GB and ε=4r); thermostat temperature control; hairpin geometry, H-bonds and stability.
+
+### Changed
+- The GB derivative cache is now kept per chunk, replacing the earlier n×n cache (O(n) memory).
+- CLI stages renumbered: build → packing → FIRE → REMC → L-BFGS → equilibrate → MD.
+
+### Known limitations
+- The force field favours helices. For trpzip2 and GB1 41–56, the minimised helix lies 20–33 kcal/mol below the hairpin, so REMC does not fold hairpins de novo. Hairpins are kinetically stable in GB MD over 10–20 ps.
+
 ## [0.2.0] — 2026-12-11
 
 ### Added

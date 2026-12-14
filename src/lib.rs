@@ -22,6 +22,7 @@ pub mod forcefield;
 pub mod integrator;
 pub mod io;
 pub mod math;
+pub mod parallel;
 
 use std::fmt;
 

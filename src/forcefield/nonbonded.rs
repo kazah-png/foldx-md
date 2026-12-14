@@ -12,6 +12,7 @@
 use super::parameters::{Dielectric, COULOMB_CONSTANT};
 use super::{Accumulator, EnergyTerms, ForceField};
 use crate::math::Vec3;
+use crate::parallel;
 
 /// Verlet neighbour list (pairs within r_c + skin), rebuilt automatically when any atom has
 /// moved more than skin/2 since the last build.
@@ -247,6 +248,40 @@ pub fn compute_nonbonded(
     out: &mut EnergyTerms,
 ) {
     nl.update(pos, &ff.excluded);
+    let pairs = nl.pairs();
+    if !ff.settings.parallel || pairs.len() < parallel::PAIR_THRESHOLD {
+        let (ev, ee) = pair_kernel(ff, pos, pairs, forces);
+        out.vdw = ev.value();
+        out.elec = ee.value();
+        return;
+    }
+    // Deterministic chunked evaluation: per-chunk force buffers reduced in chunk order.
+    let ranges = parallel::even_ranges(pairs.len(), parallel::CHUNKS);
+    let parts = parallel::map_chunks(parallel::CHUNKS, |k| {
+        let mut local = vec![Vec3::ZERO; pos.len()];
+        let (ev, ee) = pair_kernel(ff, pos, &pairs[ranges[k].clone()], &mut local);
+        (ev.value(), ee.value(), local)
+    });
+    let mut evdw = Accumulator::default();
+    let mut eelec = Accumulator::default();
+    for (ev, ee, local) in parts {
+        evdw.add(ev);
+        eelec.add(ee);
+        for (f, l) in forces.iter_mut().zip(&local) {
+            *f += *l;
+        }
+    }
+    out.vdw = evdw.value();
+    out.elec = eelec.value();
+}
+
+/// LJ + Coulomb (shifted force) over a slice of pairs; forces are accumulated into `forces`.
+fn pair_kernel(
+    ff: &ForceField,
+    pos: &[Vec3],
+    pairs: &[[u32; 2]],
+    forces: &mut [Vec3],
+) -> (Accumulator, Accumulator) {
     let rc = ff.settings.cutoff;
     let rc2 = rc * rc;
     let (inv_rc, inv_rc2) = (1.0 / rc, 1.0 / rc2);
@@ -258,7 +293,7 @@ pub fn compute_nonbonded(
     let nt = ff.n_lj_types;
     let mut evdw = Accumulator::default();
     let mut eelec = Accumulator::default();
-    for &[a, b] in nl.pairs() {
+    for &[a, b] in pairs {
         let (i, j) = (a as usize, b as usize);
         let d = pos[i] - pos[j];
         let r2 = d.norm2();
@@ -292,8 +327,7 @@ pub fn compute_nonbonded(
         forces[i] += f;
         forces[j] -= f;
     }
-    out.vdw = evdw.value();
-    out.elec = eelec.value();
+    (evdw, eelec)
 }
 
 /// Scaled 1-4 interactions (no cut-off, no shift).

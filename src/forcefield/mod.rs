@@ -264,7 +264,7 @@ impl ForceField {
             }
         }
         let gb = settings.gb.map(|p| {
-            GeneralizedBorn::new(
+            let mut gb = GeneralizedBorn::new(
                 p,
                 charges.clone(),
                 (0..top.n_atoms())
@@ -274,7 +274,9 @@ impl ForceField {
                     .iter()
                     .map(|a| parameters::gb_scale(a.ty))
                     .collect(),
-            )
+            );
+            gb.parallel = settings.parallel;
+            gb
         });
         Self {
             settings,

@@ -294,6 +294,46 @@ impl<'a> MdSimulation<'a> {
         self.step_count += 1;
     }
 
+    /// Heat and equilibrate before production.
+    ///
+    /// Velocities are drawn at `t_start`; the Langevin thermostat target is ramped linearly to
+    /// `settings.temperature` over the first 60 % of `steps` and held for the remaining 40 %,
+    /// using friction `friction` (ps⁻¹, typically stronger than in production). The production
+    /// settings are restored afterwards and the step counter is reset, so production time starts
+    /// at zero. Returns the mean temperature over the hold phase.
+    pub fn equilibrate<F: FnMut(&MdSimulation<'a>)>(
+        &mut self,
+        t_start: f64,
+        steps: usize,
+        friction: f64,
+        mut observer: F,
+    ) -> f64 {
+        let production = self.settings;
+        let target = production.temperature;
+        self.randomize_velocities(t_start.max(1.0));
+        self.settings.friction = friction;
+        let ramp = ((steps as f64) * 0.6).ceil().max(1.0);
+        let mut t_sum = 0.0;
+        let mut t_n = 0usize;
+        for k in 0..steps {
+            let frac = ((k + 1) as f64 / ramp).min(1.0);
+            self.settings.temperature = t_start + (target - t_start) * frac;
+            self.step();
+            if frac >= 1.0 {
+                t_sum += self.temperature();
+                t_n += 1;
+            }
+            observer(self);
+        }
+        self.settings = production;
+        self.step_count = 0;
+        if t_n == 0 {
+            self.temperature()
+        } else {
+            t_sum / t_n as f64
+        }
+    }
+
     /// Run `n` steps, invoking `observer` after every step.
     pub fn run<F: FnMut(&MdSimulation<'a>)>(&mut self, n: usize, mut observer: F) {
         for _ in 0..n {

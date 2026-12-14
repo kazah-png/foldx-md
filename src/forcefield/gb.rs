@@ -22,6 +22,7 @@
 use super::parameters::COULOMB_CONSTANT;
 use super::Accumulator;
 use crate::math::Vec3;
+use crate::parallel;
 
 /// OBC2 / ACE parameters.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,6 +96,8 @@ pub struct GeneralizedBorn {
     pub radii: Vec<f64>,
     /// HCT descreening scale factors s_i.
     pub scales: Vec<f64>,
+    /// Use chunked multi-threaded evaluation for large systems.
+    pub parallel: bool,
 }
 
 impl GeneralizedBorn {
@@ -105,17 +108,38 @@ impl GeneralizedBorn {
             charges,
             radii,
             scales,
+            parallel: true,
         }
     }
 
     /// Effective Born radii R_i and the chain factors dR_i/dI_i.
     pub fn born_radii(&self, pos: &[Vec3]) -> (Vec<f64>, Vec<f64>) {
-        self.born_radii_cached(pos, None)
+        let rows = self.row_chunks(pos.len());
+        self.born_radii_chunked(pos, &rows, false).0
     }
 
-    /// Born radii; if `dh` is given (length n²) it receives dH(r_ij; ρ̃_i, s_jρ̃_j)/dr at
-    /// index i·n + j, so the force pass does not have to re-evaluate the HCT integrals.
-    fn born_radii_cached(&self, pos: &[Vec3], mut dh: Option<&mut [f64]>) -> (Vec<f64>, Vec<f64>) {
+    /// Row ranges of the pair triangle: one chunk for small systems, [`parallel::CHUNKS`]
+    /// balanced chunks (evaluated on worker threads) above [`parallel::PAIR_THRESHOLD`] pairs.
+    fn row_chunks(&self, n: usize) -> Vec<std::ops::Range<usize>> {
+        let pairs = n * n.saturating_sub(1) / 2;
+        let parts = if self.parallel && pairs >= parallel::PAIR_THRESHOLD {
+            parallel::CHUNKS
+        } else {
+            1
+        };
+        parallel::triangle_ranges(n, parts)
+    }
+
+    /// Born radii, chain factors and (optionally) the per-chunk caches of
+    /// (dH_ij/dr, dH_ji/dr) in the pair order of each row chunk, so the force pass never
+    /// re-evaluates the HCT integrals.
+    #[allow(clippy::type_complexity)]
+    fn born_radii_chunked(
+        &self,
+        pos: &[Vec3],
+        rows: &[std::ops::Range<usize>],
+        keep_cache: bool,
+    ) -> ((Vec<f64>, Vec<f64>), Vec<Vec<(f64, f64)>>) {
         let p = &self.params;
         let n = pos.len();
         let rho_off: Vec<f64> = self.radii.iter().map(|r| r - p.offset).collect();
@@ -124,20 +148,31 @@ impl GeneralizedBorn {
             .zip(&self.scales)
             .map(|(r, s)| r * s)
             .collect();
-        let mut integral = vec![0.0; n];
         // Each unordered pair: one distance, both descreening directions.
-        for i in 0..n {
-            for j in i + 1..n {
-                let r = pos[i].distance(pos[j]);
-                let (hij, dij) = hct_integral(r, rho_off[i], sr[j]);
-                let (hji, dji) = hct_integral(r, rho_off[j], sr[i]);
-                integral[i] += hij;
-                integral[j] += hji;
-                if let Some(buf) = dh.as_deref_mut() {
-                    buf[i * n + j] = dij;
-                    buf[j * n + i] = dji;
+        let parts = parallel::map_chunks(rows.len(), |k| {
+            let mut integral = vec![0.0; n];
+            let mut cache = Vec::new();
+            for i in rows[k].clone() {
+                for j in i + 1..n {
+                    let r = pos[i].distance(pos[j]);
+                    let (hij, dij) = hct_integral(r, rho_off[i], sr[j]);
+                    let (hji, dji) = hct_integral(r, rho_off[j], sr[i]);
+                    integral[i] += hij;
+                    integral[j] += hji;
+                    if keep_cache {
+                        cache.push((dij, dji));
+                    }
                 }
             }
+            (integral, cache)
+        });
+        let mut integral = vec![0.0; n];
+        let mut caches = Vec::with_capacity(parts.len());
+        for (part, cache) in parts {
+            for (a, b) in integral.iter_mut().zip(&part) {
+                *a += *b;
+            }
+            caches.push(cache);
         }
         let mut big_r = vec![0.0; n];
         let mut dr_di = vec![0.0; n];
@@ -152,22 +187,92 @@ impl GeneralizedBorn {
             let darg = p.alpha - 2.0 * p.beta * psi + 3.0 * p.gamma * psi * psi;
             dr_di[i] = r_born * r_born * (1.0 - t * t) * darg * rho_off / rho;
         }
-        (big_r, dr_di)
+        ((big_r, dr_di), caches)
     }
 
     /// Accumulate forces into `forces`; returns (polar, non-polar) solvation energies.
     pub fn compute(&self, pos: &[Vec3], forces: &mut [Vec3]) -> (f64, f64) {
         let p = &self.params;
         let n = pos.len();
-        let mut dh = vec![0.0; n * n];
-        let (big_r, dr_di) = self.born_radii_cached(pos, Some(&mut dh));
+        let rows = self.row_chunks(n);
+        let ((big_r, dr_di), caches) = self.born_radii_chunked(pos, &rows, true);
         let pref = -COULOMB_CONSTANT * (1.0 / p.solute_dielectric - 1.0 / p.solvent_dielectric);
+
+        // Pass 1 (per row chunk): energies, direct forces and ∂E/∂R_i.
+        let pass1 = parallel::map_chunks(rows.len(), |k| {
+            let mut forces = vec![Vec3::ZERO; n];
+            let mut de_dr = vec![0.0; n];
+            let mut polar = Accumulator::default();
+            let mut nonpolar = Accumulator::default();
+            self.pair_pass(
+                pos,
+                rows[k].clone(),
+                &big_r,
+                pref,
+                &mut forces,
+                &mut de_dr,
+                &mut polar,
+                &mut nonpolar,
+            );
+            (forces, de_dr, polar.value(), nonpolar.value())
+        });
         let mut de_dr = vec![0.0; n];
         let mut polar = Accumulator::default();
         let mut nonpolar = Accumulator::default();
+        for (f, d, ep, enp) in pass1 {
+            for (a, b) in forces.iter_mut().zip(&f) {
+                *a += *b;
+            }
+            for (a, b) in de_dr.iter_mut().zip(&d) {
+                *a += *b;
+            }
+            polar.add(ep);
+            nonpolar.add(enp);
+        }
 
-        // Pass 1: energies, direct forces and ∂E/∂R_i.
-        for i in 0..n {
+        // Pass 2 (per row chunk): chain rule through the Born radii, using the cached dH/dr.
+        let chain: Vec<f64> = de_dr.iter().zip(&dr_di).map(|(a, b)| a * b).collect();
+        let pass2 = parallel::map_chunks(rows.len(), |k| {
+            let mut forces = vec![Vec3::ZERO; n];
+            let mut cache = caches[k].iter();
+            for i in rows[k].clone() {
+                for j in i + 1..n {
+                    let &(dij, dji) = cache.next().expect("cache covers the row chunk");
+                    // Both descreening directions of the pair act along the same unit vector.
+                    let coef = chain[i] * dij + chain[j] * dji;
+                    if coef != 0.0 {
+                        let d = pos[i] - pos[j];
+                        let g = d * (coef / d.norm());
+                        forces[i] -= g;
+                        forces[j] += g;
+                    }
+                }
+            }
+            forces
+        });
+        for f in pass2 {
+            for (a, b) in forces.iter_mut().zip(&f) {
+                *a += *b;
+            }
+        }
+        (polar.value(), nonpolar.value())
+    }
+
+    /// Self, non-polar and pair terms for the rows `rows` of the pair triangle.
+    fn pair_pass(
+        &self,
+        pos: &[Vec3],
+        rows: std::ops::Range<usize>,
+        big_r: &[f64],
+        pref: f64,
+        forces: &mut [Vec3],
+        de_dr: &mut [f64],
+        polar: &mut Accumulator,
+        nonpolar: &mut Accumulator,
+    ) {
+        let p = &self.params;
+        let n = pos.len();
+        for i in rows {
             let qi = self.charges[i];
             if qi != 0.0 {
                 polar.add(0.5 * pref * qi * qi / big_r[i]);
@@ -214,22 +319,6 @@ impl GeneralizedBorn {
                 de_dr[j] += common * big_r[i];
             }
         }
-
-        // Pass 2: chain rule through the Born radii.
-        for i in 0..n {
-            let chain_i = de_dr[i] * dr_di[i];
-            for j in i + 1..n {
-                // Both descreening directions of the pair act along the same unit vector.
-                let coef = chain_i * dh[i * n + j] + de_dr[j] * dr_di[j] * dh[j * n + i];
-                if coef != 0.0 {
-                    let d = pos[i] - pos[j];
-                    let g = d * (coef / d.norm());
-                    forces[i] -= g;
-                    forces[j] += g;
-                }
-            }
-        }
-        (polar.value(), nonpolar.value())
     }
 }
 

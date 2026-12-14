@@ -238,6 +238,8 @@ pub struct ForceFieldSettings {
     pub use_hbond: bool,
     /// Generalized Born (OBC2) implicit solvent; `None` uses the dielectric model alone.
     pub gb: Option<GbParams>,
+    /// Allow deterministic multi-threaded kernels for large systems (see [`crate::parallel`]).
+    pub parallel: bool,
 }
 
 impl Default for ForceFieldSettings {
@@ -251,6 +253,7 @@ impl Default for ForceFieldSettings {
             hbond: HBondParams::default(),
             use_hbond: true,
             gb: None,
+            parallel: true,
         }
     }
 }

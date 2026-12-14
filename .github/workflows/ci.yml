@@ -37,3 +37,5 @@ jobs:
       - run: cargo test --release
       - name: CLI smoke run
         run: cargo run --release -- --seq AAAAAAAAAAAA --mc-cycles 40 --steps 2000 --out trajectory.pdb --metrics energy.csv
+      - name: CLI hairpin GB smoke run
+        run: cargo run --release -- --seq SWTWENGKWTWK --start hairpin --solvent gb --mc-cycles 0 --steps 500 --equil 500 --out hairpin.pdb --metrics hairpin.csv

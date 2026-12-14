@@ -27,7 +27,8 @@ INPUT:
     --pdb <FILE>           Start from PDB coordinates (capped peptide, e.g. a FOLDX-MD frame);
                            the sequence is inferred from the residue names
     --model <N>            PDB model to read, 1-based                             [last]
-    --start <CONF>         Starting conformation: extended | helix | beta | ppii   [extended]
+    --start <CONF>         Starting conformation:
+                           extended | helix | beta | ppii | hairpin             [extended]
 
 FORCE FIELD:
     --solvent <MODEL>      Implicit solvent: eps4r (ε = 4r, 12 Å cut-off) |
@@ -47,6 +48,8 @@ MOLECULAR DYNAMICS (Velocity Verlet + Langevin):
     --temp <K>             Thermostat temperature                                 [300]
     --friction <PS^-1>     Langevin friction (0 = NVE)                            [1.0]
     --shake                Constrain X-H bonds even at dt = 1 fs
+    --equil <N>            Heating/equilibration steps before production
+                           (ramp 50 K → T over 60 %, hold 40 %, γ = 5 ps⁻¹; 0 = off) [5000]
 
 OUTPUT:
     --out <FILE>           Multi-model PDB trajectory                             [trajectory.pdb]
@@ -76,6 +79,7 @@ struct Options {
     out: PathBuf,
     metrics: PathBuf,
     frame_every: usize,
+    equil: usize,
     seed: u64,
 }
 
@@ -101,6 +105,7 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
         out: PathBuf::from("trajectory.pdb"),
         metrics: PathBuf::from("energy.csv"),
         frame_every: 500,
+        equil: 5000,
         seed: 2024,
     };
     let mut i = 0;
@@ -140,6 +145,7 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
                     "helix" => Conformation::AlphaHelix,
                     "beta" => Conformation::BetaStrand,
                     "ppii" => Conformation::PolyProlineII,
+                    "hairpin" => Conformation::BetaHairpin,
                     s => return Err(FoldxError::new(format!("unknown conformation '{s}'"))),
                 }
             }
@@ -156,6 +162,7 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
             "--shake" => o.shake = true,
             "--out" => o.out = PathBuf::from(value(&mut i, flag)?),
             "--metrics" => o.metrics = PathBuf::from(value(&mut i, flag)?),
+            "--equil" => o.equil = num(&value(&mut i, flag)?, flag)?,
             "--frame-every" => o.frame_every = num::<usize>(&value(&mut i, flag)?, flag)?.max(1),
             "--seed" => o.seed = num(&value(&mut i, flag)?, flag)?,
             other => {
@@ -327,6 +334,15 @@ fn run(o: Options) -> Result<(), FoldxError> {
         ob.dssp
     );
 
+    // ---- Stage 1b: rotamer packing of built side chains (skipped for PDB input) ------------
+    if pdb_model.is_none() {
+        let pk = integrator::pack_side_chains(&ff, &top, &mut peptide.positions, 10);
+        println!(
+            "[2] packing      E = {:>12.3} kcal/mol   ({} rotamer changes in {} sweeps)",
+            pk.final_energy, pk.changes, pk.sweeps
+        );
+    }
+
     // ---- Stage 1: FIRE clash removal ------------------------------------------------------
     let rep = integrator::fire(
         &ff,
@@ -343,7 +359,7 @@ fn run(o: Options) -> Result<(), FoldxError> {
         &remarks("fire", rep.iterations as u64, e.total(), &ob),
     )?;
     println!(
-        "[2] FIRE         E = {:>12.3} kcal/mol   |F|max = {:.3}  ({} steps, converged = {})",
+        "[3] FIRE         E = {:>12.3} kcal/mol   |F|max = {:.3}  ({} steps, converged = {})",
         rep.final_energy, rep.max_force, rep.iterations, rep.converged
     );
 
@@ -384,7 +400,7 @@ fn run(o: Options) -> Result<(), FoldxError> {
         }
         let total_moves = o.mc_cycles * o.mc_steps * o.replicas;
         println!(
-            "[3] REMC         E_best = {:>9.3} kcal/mol   {} replicas {:.0}-{:.0} K, {} moves in {:.2} s",
+            "[4] REMC         E_best = {:>9.3} kcal/mol   {} replicas {:.0}-{:.0} K, {} moves in {:.2} s",
             res.best_energy,
             res.temperatures.len(),
             o.tmin,
@@ -418,7 +434,7 @@ fn run(o: Options) -> Result<(), FoldxError> {
         &remarks("lbfgs", rep.iterations as u64, e.total(), &ob),
     )?;
     println!(
-        "[4] L-BFGS       E = {:>12.3} kcal/mol   |F|max = {:.4}  ({} steps)   DSSP {}",
+        "[5] L-BFGS       E = {:>12.3} kcal/mol   |F|max = {:.4}  ({} steps)   DSSP {}",
         rep.final_energy, rep.max_force, rep.iterations, ob.dssp
     );
 
@@ -433,9 +449,44 @@ fn run(o: Options) -> Result<(), FoldxError> {
             ..Default::default()
         };
         let mut md = MdSimulation::new(&ff, &top, peptide.positions.clone(), settings);
-        md.randomize_velocities(o.temp);
-        let tmd = Instant::now();
         let metrics_every = (o.frame_every / 5).max(1);
+        if o.equil > 0 {
+            // Heating ramp 50 K → T (60 %) + hold (40 %) with stronger friction.
+            let te = Instant::now();
+            let mut k = 0u64;
+            let mut io_err: Option<std::io::Error> = None;
+            let t_hold = md.equilibrate(50.0, o.equil, 5.0, |s| {
+                k += 1;
+                if k % metrics_every as u64 == 0 {
+                    let ob = observe(&top, &s.positions, &helix_ref);
+                    let r = row(
+                        "equil",
+                        k,
+                        k as f64 * o.dt * 1e-3,
+                        s.temperature(),
+                        s.kinetic_energy(),
+                        s.terms,
+                        &ob,
+                    );
+                    if let Err(e) = csv.write_row(&r) {
+                        io_err.get_or_insert(e);
+                    }
+                }
+            });
+            if let Some(e) = io_err {
+                return Err(e.into());
+            }
+            println!(
+                "[6] equilibrate  {} steps: heat 50 → {:.0} K, hold <T> = {:.1} K  ({:.2} s)",
+                o.equil,
+                o.temp,
+                t_hold,
+                te.elapsed().as_secs_f64()
+            );
+        } else {
+            md.randomize_velocities(o.temp);
+        }
+        let tmd = Instant::now();
         let mut t_sum = 0.0;
         let mut t_n = 0usize;
         for step in 1..=o.steps {
@@ -471,7 +522,7 @@ fn run(o: Options) -> Result<(), FoldxError> {
         let el = tmd.elapsed().as_secs_f64();
         let ns_day = md.time_ps() * 1e-3 / (el / 86400.0);
         println!(
-            "[5] Langevin MD  {} steps × {} fs = {:.1} ps at {:.0} K  (<T> = {:.1} K, {:.1} ns/day, {} nlist builds{})",
+            "[7] Langevin MD  {} steps × {} fs = {:.1} ps at {:.0} K  (<T> = {:.1} K, {:.1} ns/day, {} nlist builds{})",
             o.steps,
             o.dt,
             md.time_ps(),

@@ -81,6 +81,18 @@ O  v ← c₁ v + c₂ √(k_B T/m) ξ ;  RATTLE_v      (c₁ = e^{−γΔt}, c�
 
 At 2 fs the C=O stretch and the X–H bends are still integrated explicitly.
 
+**Heating and equilibration** (`MdSimulation::equilibrate`, CLI `--equil N`, default 5 000 steps). A
+minimised structure has no potential energy above its minimum. If production starts with velocities at
+T, equipartition moves about half of the kinetic energy into the potential within ~1 ps, and the run
+sits near T/2: 150 K instead of 300 K in NVE, as asserted by `test_thermostat`. The protocol is:
+
+1. Draw velocities at 50 K.
+2. Ramp the Langevin target linearly to T over 60 % of the steps, with γ = 5 ps⁻¹.
+3. Hold at T for the remaining 40 %.
+4. Restore the production settings and reset the clock to zero.
+
+Production then samples the target: ⟨T⟩ = 298.9 K over 20 ps at 300 K.
+
 ## 4. Torsion-space Monte Carlo and replica exchange
 
 All proposals are symmetric, so the Metropolis rule min{1, e^{−βΔU}} satisfies detailed balance.
@@ -145,7 +157,64 @@ peptide written by another program.
 * **Equilibrium geometry**: always taken from the ideal NeRF-built reference, not from the input file,
   so a strained input relaxes towards the force-field geometry.
 
-## 7. Reproducibility and numerics
+## 7. Side-chain packing
+
+`pack_side_chains` runs a greedy iterative packer with the backbone fixed:
+
+* Each residue with rotatable χ angles (not proline, whose χ are part of its ring) gets a candidate set:
+  every library rotamer with χ₁ and χ₂ independently offset by −20°, 0° and +20°, plus its current
+  conformation.
+* Each candidate is applied by rigid pivot rotations and scored with the full force field. The
+  lowest-energy candidate is kept.
+* Sweeps repeat until no residue changes.
+
+Minimisation alone cannot untangle aromatic rings threaded through each other in compact templates. For
+the trpzip2 hairpin the packer removes 134 → 9 clashes (3.5 × 10⁹ → 94 kcal/mol) in 3 sweeps, and the
+subsequent minimisation removes the rest. The CLI packs every built structure; PDB inputs keep their
+own rotamers.
+
+## 8. β-hairpin template
+
+The 2:2 hairpin template has a type-I′ turn at the chain centre (i+1: φ/ψ = 60°/30°;
+i+2: 90°/0°). The strand residues use (−100°, 110°), and the turn-flanking residues use
+(−130°, 120°) before the turn and (−100°, 100°) after it.
+
+These values came from a systematic grid search (10° steps over strand and flank dihedrals, 262 144
+builds) that maximised Kabsch–Sander cross-strand H-bonds and DSSP `E` residues while minimising clashes.
+Uniform-strand templates, the textbook (−120°, 130°) included, never exceeded 3 cross-strand H-bonds
+without clashing. The chosen template minimises to `EEEEETTEEEEE` with 6 cross-strand H-bonds for
+ACE-A₅NGA₅-NME.
+
+## 9. Deterministic parallelism
+
+`crate::parallel` uses only `std::thread::scope`, no external crates.
+
+* **Fixed chunking**: every parallel kernel is split into a fixed 16 chunks, independent of the core count.
+  Each chunk accumulates into its own force buffer and energy accumulators, and the partial results are
+  reduced in chunk order.
+* **Reproducibility**: results are therefore bit-identical on any machine and with any thread count
+  (`FOLDX_THREADS=1` included). Seeded trajectories stay reproducible.
+* **When it goes parallel**: only when a kernel has at least 120 000 pair interactions, a decision based on
+  the data, never the hardware. Below that, thread start-up (~0.4 ms on Windows) costs more than it saves,
+  and small peptides are already parallelised across replica-exchange replicas.
+* **Non-bonded kernel**: the neighbour list is cut into 16 equal pair ranges.
+* **Generalized Born**: the pair triangle is cut into 16 row ranges with equal pair counts. Each chunk
+  caches its dH/dr values in pair order during the Born-radius pass and replays them in the force pass
+  over the same rows.
+* **Settings**: `ForceFieldSettings::parallel = false` forces serial evaluation.
+
+Measured on a 6-core / 12-thread desktop, helical test proteins (ms per energy + force evaluation):
+
+| Residues | Atoms | ε = 4r, serial | ε = 4r, 12 threads | GB, serial | GB, 12 threads |
+|---|---|---|---|---|---|
+| 100 | 1 021 | 1.9 | 2.3 | 61.5 | 20.0 |
+| 200 | 2 036 | 3.4 | 2.1 | 211 | 41.7 |
+| 300 | 3 051 | 5.0 | 2.7 | 502 | 96.9 |
+
+For 100 residues with ε = 4r there are 77 455 pairs, below the threshold, so the parallel kernel does
+not run and the difference between the two columns is measurement noise.
+
+## 10. Reproducibility and numerics
 
 * All randomness (velocities, thermostat noise, MC proposals, Metropolis tests, replica swaps) comes from
   `ChaCha8Rng` streams seeded from `--seed`.

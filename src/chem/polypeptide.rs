@@ -63,7 +63,10 @@ pub enum Conformation {
     AlphaHelix,
     BetaStrand,
     PolyProlineII,
-    /// Two strands joined by a type-I′ turn at the chain centre.
+    /// 2:2 β-hairpin: two antiparallel strands joined by a type-I′ turn at the chain centre.
+    /// Strand and turn-flanking dihedrals were chosen by a systematic grid search maximising
+    /// cross-strand Kabsch–Sander H-bonds without steric clashes (ACE-A₅NGA₅-NME minimises to
+    /// DSSP `EEEEETTEEEEE` with 6 cross-strand H-bonds).
     BetaHairpin,
     /// Explicit per-residue dihedrals (must match the sequence length).
     Custom(Vec<BackboneDihedrals>),
@@ -78,11 +81,18 @@ impl Conformation {
             Conformation::BetaStrand => vec![BackboneDihedrals::BETA_STRAND; n],
             Conformation::PolyProlineII => vec![BackboneDihedrals::PPII; n],
             Conformation::BetaHairpin => {
-                let mut v = vec![BackboneDihedrals::BETA_STRAND; n];
+                let mut v = vec![BackboneDihedrals::new(-100.0, 110.0, 180.0); n];
                 if n >= 4 {
                     let t = n / 2 - 1;
+                    // Type-I′ turn (i+1, i+2) with its flanking strand residues.
                     v[t] = BackboneDihedrals::new(60.0, 30.0, 180.0);
                     v[t + 1] = BackboneDihedrals::new(90.0, 0.0, 180.0);
+                    if t >= 1 {
+                        v[t - 1] = BackboneDihedrals::new(-130.0, 120.0, 180.0);
+                    }
+                    if t + 2 < n {
+                        v[t + 2] = BackboneDihedrals::new(-100.0, 100.0, 180.0);
+                    }
                 }
                 v
             }
