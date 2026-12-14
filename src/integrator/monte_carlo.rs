@@ -166,8 +166,9 @@ impl McReplica {
             return false;
         }
         self.attempted += 1;
+        // Metropolis needs energies only; `forces` is just a scratch buffer here.
         let e_new = ff
-            .compute(&self.positions, &mut self.nlist, &mut self.forces)
+            .energy_into(&self.positions, &mut self.nlist, &mut self.forces)
             .total();
         let de = e_new - self.energy;
         let accept = de <= 0.0 || {
@@ -227,6 +228,11 @@ pub struct RemcSettings {
     /// Propagate replicas on parallel threads.
     pub parallel: bool,
     pub moves: McSettings,
+    /// Rebuild the starting structure with ideal covalent geometry (keeping its φ/ψ/χ) before
+    /// sampling. Torsional moves freeze bond lengths and angles, so sampling inherits whatever
+    /// geometry the start has; see [`Peptide::idealize`](crate::chem::Peptide::idealize). Falls
+    /// back to the given coordinates for topologies the builder cannot reproduce.
+    pub idealize_geometry: bool,
 }
 
 impl Default for RemcSettings {
@@ -240,6 +246,7 @@ impl Default for RemcSettings {
             seed: 2024,
             parallel: true,
             moves: McSettings::default(),
+            idealize_geometry: true,
         }
     }
 }
@@ -252,6 +259,9 @@ pub struct RemcProgress<'a> {
     /// Coordinates currently at the lowest temperature.
     pub lowest_t_positions: &'a [Vec3],
     pub best_energy: f64,
+    /// All replicas, ordered by temperature (index k ↔ `temperatures[k]`), after the exchange
+    /// step of this cycle. Used to collect canonical samples at every temperature.
+    pub replicas: &'a [McReplica],
 }
 
 /// Outcome of a replica-exchange run.
@@ -276,6 +286,12 @@ pub fn replica_exchange<F: FnMut(&RemcProgress)>(
 ) -> RemcResult {
     let temps = geometric_temperatures(s.n_replicas, s.t_min, s.t_max);
     let moves = MoveSet::new(top);
+    let start: Vec<Vec3> = if s.idealize_geometry {
+        crate::chem::Peptide::idealize(top, initial).unwrap_or_else(|_| initial.to_vec())
+    } else {
+        initial.to_vec()
+    };
+    let initial = start.as_slice();
     let nrep = temps.len();
     let mut replicas: Vec<McReplica> = temps
         .iter()
@@ -307,7 +323,13 @@ pub fn replica_exchange<F: FnMut(&RemcProgress)>(
             std::thread::scope(|scope| {
                 for rep in replicas.iter_mut() {
                     let moves = &moves;
-                    scope.spawn(move || rep.run(ff, top, moves, &s.moves, s.steps_per_cycle));
+                    // Replica threads already saturate the machine: nested kernels run their
+                    // (identical) chunk decomposition serially instead of spawning more threads.
+                    scope.spawn(move || {
+                        crate::parallel::as_worker(|| {
+                            rep.run(ff, top, moves, &s.moves, s.steps_per_cycle)
+                        })
+                    });
                 }
             });
         } else {
@@ -347,6 +369,7 @@ pub fn replica_exchange<F: FnMut(&RemcProgress)>(
             energies: replicas.iter().map(|r| r.energy).collect(),
             lowest_t_positions: &replicas[0].positions,
             best_energy,
+            replicas: &replicas,
         });
     }
 

@@ -94,3 +94,22 @@ fn parallel_forces_match_finite_differences() {
     println!("parallel path: max |F_an − F_fd| = {max_err:.2e}");
     assert!(max_err < 1e-5, "max error {max_err}");
 }
+
+/// The energy-only path used by Monte Carlo (no GB chain-rule pass) must reproduce the energies
+/// of the full force evaluation bit for bit, both below and above the parallel threshold.
+#[test]
+fn energy_only_path_is_bit_identical_to_compute() {
+    let small = Peptide::build("SWTWENGKWTWK", &Conformation::BetaHairpin).unwrap();
+    for p in [&small, &big_system()] {
+        for settings in [ForceFieldSettings::gb_obc(), ForceFieldSettings::default()] {
+            let ff = ForceField::new(&p.topology, settings);
+            let mut nl = ff.neighbor_list();
+            let mut f = vec![Vec3::ZERO; p.positions.len()];
+            let full = ff.compute(&p.positions, &mut nl, &mut f);
+            let fast = ff.energy(&p.positions, &mut nl);
+            assert_eq!(full.total().to_bits(), fast.total().to_bits());
+            assert_eq!(full.gb_polar.to_bits(), fast.gb_polar.to_bits());
+            assert_eq!(full.gb_nonpolar.to_bits(), fast.gb_nonpolar.to_bits());
+        }
+    }
+}

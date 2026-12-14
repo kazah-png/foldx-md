@@ -15,6 +15,11 @@
 * Cell buffers are reused across builds, which avoids allocator contention when replicas run in parallel.
 * Monte Carlo pivot moves displace many atoms, so the same criterion simply triggers rebuilds as needed;
   correctness never depends on the caller.
+* **Complete lists**: if the bounding-box diagonal at build time is below r_c + skin, the list contains
+  *every* non-excluded pair and is flagged complete. Generalized Born uses an effectively infinite
+  cut-off, so its list is always complete. A complete list stays valid however far atoms move, as long
+  as the diagonal stays below r_c + skin. This check replaces the skin/2 test, so a large pivot move
+  never triggers an O(N²) rebuild.
 
 ## 2. Energy minimisation
 
@@ -117,6 +122,38 @@ from 280 to 450 K.
 * For ACE-A₁₂-NME, swap acceptance is 0.7–0.9 and move acceptance 0.38–0.60. The fully extended chain
   reaches a complete α-helix (12/12 αR, Cα-RMSD 0.26 Å) within about 40 000 moves per replica.
 
+**Ideal covalent geometry**: torsional moves keep bond lengths and angles frozen at the starting
+structure's values. Cartesian minimisation of the extended start (FIRE in the CLI pipeline) relaxes them
+toward extended-state values; in particular τ = N–Cα–C opens from 111.2° to ≈ 112.9° in Ace-Ala₁₂-Nme.
+Freezing that geometry biases every replica against the helix:
+
+| REMC start geometry | helix fraction at 250 K | T½ (helix = 0.5) |
+|---|---|---|
+| FIRE-relaxed extended chain | 0.69 | 388 K |
+| ideal (Engh–Huber) geometry | 0.91 | 546 K |
+
+`replica_exchange` therefore rebuilds its start with `Peptide::idealize` by default
+(`RemcSettings::idealize_geometry`). The rebuild keeps every rotatable torsion (φ, ψ, χ) of the input,
+resets bond lengths, bond angles and ω to the builder's ideal values, and superimposes the result on
+the input. This is the standard choice of fixed-geometry torsion-space models (ECEPP, Rosetta). With it,
+REMC started from a helix and from a relaxed extended chain gives the same melting curve
+(`test_thermo`).
+
+**Energy-only moves**: the Metropolis test needs ΔU only. Moves evaluate `ForceField::energy_into`,
+which returns energies bit-identical to the full evaluation but skips the parts that exist only for
+forces:
+
+* the Generalized Born chain-rule pass through the Born radii, with its dH/dr cache;
+* the derivative arithmetic of the HCT integrals and of the GB pair loop, removed at compile time via
+  const generics.
+
+The Born-radius pass dominates the remaining cost. Per-move cost with GB, measured single-threaded:
+
+| Peptide | Atoms | Energy + forces | Energy only | Speed-up |
+|---|---|---|---|---|
+| trpzip2 | 148 | 0.76 ms | 0.50 ms | 1.5× |
+| trpzip2 + GB1 41–56 | 305 | 3.16 ms | 2.10 ms | 1.5× |
+
 **Simulated annealing** is also provided: a geometric T schedule in 100 blocks, with the step width shrinking
 from Δ_max to Δ_min.
 
@@ -202,6 +239,10 @@ ACE-A₅NGA₅-NME.
   caches its dH/dr values in pair order during the Born-radius pass and replays them in the force pass
   over the same rows.
 * **Settings**: `ForceFieldSettings::parallel = false` forces serial evaluation.
+* **No nested parallelism**: chunk workers and replica-exchange threads mark themselves as workers via a
+  thread-local flag (`parallel::as_worker`). Kernels called on a worker run the same 16-chunk
+  decomposition serially instead of spawning more threads, so results stay bit-identical. Without this,
+  8 replicas × 12 kernel threads would oversubscribe the machine for large GB systems.
 
 Measured on a 6-core / 12-thread desktop, helical test proteins (ms per energy + force evaluation):
 
@@ -224,3 +265,56 @@ not run and the difference between the two columns is measurement noise.
   cut-off; the maximum error is 2.1 × 10⁻⁷ kcal mol⁻¹ Å⁻¹.
 * The code is portable Rust compiled at `opt-level = 3` with thin LTO. No hand-written SIMD intrinsics are
   used; the compiler auto-vectorises the inner kernels.
+
+## 11. Equilibrium thermodynamics: binless WHAM / MBAR
+
+After burn-in, every replica contributes one canonical sample per exchange cycle (`RemcProgress::replicas`).
+Replica k at β_k = 1/(k_B T_k) contributes N_k energies E_n. The dimensionless free energies
+f_k = −ln Z_k solve the self-consistent binless WHAM equations (Kumar et al. 1992), identical to MBAR
+for a temperature ladder (Shirts & Chodera 2008):
+
+```
+f_k = −ln Σ_n exp(−β_k E_n) / D_n,     D_n = Σ_j N_j exp(f_j − β_j E_n)
+```
+
+The equations are iterated from f = 0 until max |Δf| < 10⁻¹⁰, with f_0 = 0 fixed. Every sum is a
+log-sum-exp, so energies of hundreds of kcal/mol cannot overflow. The canonical average at any β in
+the sampled range is
+
+```
+⟨A⟩_β = Σ_n w_n A_n,    w_n ∝ exp(−β E_n) / D_n
+```
+
+and the configurational heat capacity is C_v = (⟨E²⟩ − ⟨E⟩²)/(k_B T²).
+
+* **Errors**: block averaging. Each series is cut into B = 5 contiguous blocks in time, WHAM is solved
+  per block, and the standard error over blocks is s/√B. Block b of every temperature covers the same
+  fraction of the run, so replica exchange keeps the blocks consistent.
+* **Diagnostics**: the Kish effective sample size 1/Σ w_n² at each temperature.
+* **CLI**: `--thermo FILE` writes ⟨E⟩, C_v, helix fraction, i→i+4 H-bonds and Rg with errors on a
+  61-point grid; `--burn-in` sets the discarded fraction of cycles (default 0.2).
+
+**Validation against exact ensembles** (`tests/test_thermo.rs`; the samples are drawn exactly from the
+Boltzmann distribution at each rung):
+
+| System | Quantity | Result |
+|---|---|---|
+| 30-dimensional harmonic oscillator, 6 rungs, 250–600 K | f_k vs −(d/2) ln(T_k/T_0) | \|Δf\| ≤ 0.005 |
+| | ⟨E⟩, C_v between rungs | ≤ 0.3 % and ≤ 1.5 % error |
+| Two-state (Schottky), ε = 10 kcal/mol, T½ = 350 K | P₁(T) | max error 0.0014 |
+| | C_v peak | 343.31 K vs exact 343.44 K |
+| | block errors vs σ/√N_eff | agree to within a factor of 1.6 |
+
+**Ace-(Ala)₁₂-Nme helix–coil transition** (ε = 4r, 12 replicas 250–800 K, 600 cycles):
+
+* The helix fraction falls from 0.91 at 250 K to 0.15 at 800 K, with T½ ≈ 546 K.
+* The transition is broad and weakly cooperative, as expected for 12 residues. C_v has only a broad
+  maximum near 750 K, with large errors.
+* Runs started from the helix and from the extended chain agree to ≤ 0.025 at every temperature after
+  1000 cycles. At the CI-sized 250 cycles they agree within block errors up to 600 K, while the
+  high-temperature tail is still relaxing.
+* Experimentally, alanine-rich peptides melt near room temperature, so the high T½ is another
+  manifestation of the model's helix bias (README, limitations).
+
+Torsional MC samples the Boltzmann distribution in dihedral space at fixed bond lengths and angles
+(no Fixman/Jacobian correction), so C_v is the configurational heat capacity of that model.

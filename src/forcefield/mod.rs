@@ -328,10 +328,34 @@ impl ForceField {
         self.gb.as_ref().map(|gb| gb.born_radii(pos).0)
     }
 
-    /// Energy only (forces computed into a scratch buffer).
+    /// Energy only (allocates a scratch force buffer; see [`energy_into`](Self::energy_into)).
     pub fn energy(&self, pos: &[Vec3], nl: &mut NeighborList) -> EnergyTerms {
         let mut f = vec![Vec3::ZERO; pos.len()];
-        self.compute(pos, nl, &mut f)
+        self.energy_into(pos, nl, &mut f)
+    }
+
+    /// Energy only, bit-identical to [`compute`](Self::compute). The cheap terms still write
+    /// their forces into `scratch`, which holds garbage afterwards. The Generalized Born
+    /// chain-rule pass, the dominant force cost with GB, is skipped entirely.
+    pub fn energy_into(
+        &self,
+        pos: &[Vec3],
+        nl: &mut NeighborList,
+        scratch: &mut [Vec3],
+    ) -> EnergyTerms {
+        debug_assert_eq!(pos.len(), self.n_atoms());
+        scratch.iter_mut().for_each(|f| *f = Vec3::ZERO);
+        let mut e = EnergyTerms::default();
+        bonded::compute_bonded(self, pos, scratch, &mut e);
+        nonbonded::compute_nonbonded(self, pos, nl, scratch, &mut e);
+        nonbonded::compute_pairs14(self, pos, scratch, &mut e);
+        hbond::compute_hbonds(self, pos, scratch, &mut e);
+        if let Some(gb) = &self.gb {
+            let (polar, nonpolar) = gb.energy(pos);
+            e.gb_polar = polar;
+            e.gb_nonpolar = nonpolar;
+        }
+        e
     }
 }
 

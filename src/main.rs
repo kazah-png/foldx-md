@@ -41,6 +41,10 @@ FOLDING (replica-exchange torsional Monte Carlo):
     --tmin <K>             Lowest replica temperature                             [280]
     --tmax <K>             Highest replica temperature                            [450]
     --serial               Run replicas sequentially (no threads)
+    --thermo <FILE>        Equilibrium thermodynamics from all replicas (binless WHAM/MBAR):
+                           CSV of <E>, Cv, helix fraction, H-bonds and Rg vs temperature,
+                           with block-averaged standard errors
+    --burn-in <FRAC>       Fraction of REMC cycles discarded before sampling         [0.2]
 
 MOLECULAR DYNAMICS (Velocity Verlet + Langevin):
     --steps <N>            MD steps                                               [20000]
@@ -71,6 +75,8 @@ struct Options {
     tmin: f64,
     tmax: f64,
     parallel: bool,
+    thermo: Option<PathBuf>,
+    burn_in: f64,
     steps: usize,
     dt: f64,
     temp: f64,
@@ -97,6 +103,8 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
         tmin: 280.0,
         tmax: 450.0,
         parallel: true,
+        thermo: None,
+        burn_in: 0.2,
         steps: 20_000,
         dt: 1.0,
         temp: 300.0,
@@ -155,6 +163,8 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
             "--tmin" => o.tmin = num(&value(&mut i, flag)?, flag)?,
             "--tmax" => o.tmax = num(&value(&mut i, flag)?, flag)?,
             "--serial" => o.parallel = false,
+            "--thermo" => o.thermo = Some(PathBuf::from(value(&mut i, flag)?)),
+            "--burn-in" => o.burn_in = num(&value(&mut i, flag)?, flag)?,
             "--steps" => o.steps = num(&value(&mut i, flag)?, flag)?,
             "--dt" => o.dt = num(&value(&mut i, flag)?, flag)?,
             "--temp" => o.temp = num(&value(&mut i, flag)?, flag)?,
@@ -183,6 +193,12 @@ fn parse_args() -> Result<Option<Options>, FoldxError> {
     }
     if o.replicas == 0 || o.tmin <= 0.0 || o.tmax < o.tmin {
         return Err(FoldxError::new("invalid replica temperature ladder"));
+    }
+    if !(0.0..1.0).contains(&o.burn_in) {
+        return Err(FoldxError::new("--burn-in must be in [0, 1)"));
+    }
+    if o.thermo.is_some() && o.mc_cycles == 0 {
+        return Err(FoldxError::new("--thermo requires REMC (--mc-cycles > 0)"));
     }
     if o.dt <= 0.0 || o.dt > 2.5 {
         return Err(FoldxError::new("time step must be in (0, 2.5] fs"));
@@ -378,7 +394,12 @@ fn run(o: Options) -> Result<(), FoldxError> {
         let frame_cycles = (o.mc_cycles / 20).max(1);
         let tm = Instant::now();
         let mut io_err: Option<std::io::Error> = None;
+        let burn = (o.burn_in * o.mc_cycles as f64).floor() as usize;
+        let mut samples = ThermoSamples::new(o.replicas);
         let res = integrator::replica_exchange(&ff, &top, &peptide.positions, &s, |p| {
+            if o.thermo.is_some() && p.cycle >= burn {
+                samples.record(&top, p.replicas);
+            }
             if (p.cycle + 1) % frame_cycles == 0 || p.cycle + 1 == s.cycles {
                 let mut nl2 = ff.neighbor_list();
                 let terms = ff.energy(p.lowest_t_positions, &mut nl2);
@@ -420,6 +441,9 @@ fn run(o: Options) -> Result<(), FoldxError> {
             .collect();
         println!("                 move acceptance  [{}]", acc.join(" "));
         println!("                 swap acceptance  [{}]", exa.join(" "));
+        if let Some(path) = &o.thermo {
+            write_thermo(path, &res.temperatures, &samples)?;
+        }
         peptide.positions = res.best_positions;
     }
 
@@ -580,6 +604,106 @@ fn run(o: Options) -> Result<(), FoldxError> {
     );
     println!("  metrics      : {}", o.metrics.display());
     println!("  wall time    : {:.2} s", t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// Canonical samples of every replica (index = temperature rank) collected after burn-in.
+struct ThermoSamples {
+    energy: Vec<Vec<f64>>,
+    helix: Vec<Vec<f64>>,
+    hbonds: Vec<Vec<f64>>,
+    rg: Vec<Vec<f64>>,
+}
+
+impl ThermoSamples {
+    fn new(n: usize) -> Self {
+        Self {
+            energy: vec![Vec::new(); n],
+            helix: vec![Vec::new(); n],
+            hbonds: vec![Vec::new(); n],
+            rg: vec![Vec::new(); n],
+        }
+    }
+
+    fn record(&mut self, top: &Topology, replicas: &[integrator::McReplica]) {
+        let ca_idx = top.ca_indices();
+        for (k, r) in replicas.iter().enumerate() {
+            let ss = assign_secondary_structure(top, &r.positions);
+            let ca: Vec<Vec3> = ca_idx.iter().map(|&i| r.positions[i]).collect();
+            self.energy[k].push(r.energy);
+            self.helix[k].push(ss.helix_fraction());
+            self.hbonds[k].push(ss.count_hbonds_with_offset(4) as f64);
+            self.rg[k].push(analysis::radius_of_gyration(&ca, None));
+        }
+    }
+}
+
+/// Solve WHAM over all replicas, write the reweighted profile and print a summary.
+fn write_thermo(path: &PathBuf, temperatures: &[f64], s: &ThermoSamples) -> Result<(), FoldxError> {
+    use foldx_md::analysis::thermo::{
+        block_errors, crossing, heat_capacity_peak, pooled, profile, Wham,
+    };
+    use std::fmt::Write as _;
+    let n_samples: usize = s.energy.iter().map(Vec::len).sum();
+    let wham = Wham::new(temperatures, &s.energy)?;
+    let obs = [pooled(&s.helix), pooled(&s.hbonds), pooled(&s.rg)];
+    let n_points = 61;
+    let prof = profile(&wham, &obs, n_points);
+    let per_t = [s.helix.clone(), s.hbonds.clone(), s.rg.clone()];
+    let blocks = 5;
+    let err = if s.energy[0].len() >= 2 * blocks {
+        Some(block_errors(
+            temperatures,
+            &s.energy,
+            &per_t,
+            blocks,
+            n_points,
+        )?)
+    } else {
+        None
+    };
+    let mut out = String::from(
+        "temperature_K,energy_kcal_mol,energy_err,cv_kcal_mol_K,cv_err,helix_fraction,helix_err,hbonds_i_i4,hbonds_err,rg_A,rg_err,n_eff\n",
+    );
+    for (i, p) in prof.iter().enumerate() {
+        let e = |f: &dyn Fn(&foldx_md::analysis::ThermoPoint) -> f64| {
+            err.as_ref().map(|v| f(&v[i])).unwrap_or(f64::NAN)
+        };
+        let _ = writeln!(
+            out,
+            "{:.2},{:.5},{:.5},{:.6},{:.6},{:.5},{:.5},{:.4},{:.4},{:.4},{:.4},{:.1}",
+            p.temperature,
+            p.energy,
+            e(&|q| q.energy),
+            p.heat_capacity,
+            e(&|q| q.heat_capacity),
+            p.observables[0],
+            e(&|q| q.observables[0]),
+            p.observables[1],
+            e(&|q| q.observables[1]),
+            p.observables[2],
+            e(&|q| q.observables[2]),
+            p.effective_samples
+        );
+    }
+    std::fs::write(path, out)
+        .map_err(|e| FoldxError::new(format!("cannot write {}: {e}", path.display())))?;
+    let fmt_t = |t: Option<f64>, what: &str| match t {
+        Some(t) => format!("{what} at {t:.0} K"),
+        None => format!("{what} outside the ladder"),
+    };
+    println!(
+        "                 WHAM: {n_samples} samples, {} iterations{}; {}, {}  → {}",
+        wham.iterations,
+        if wham.converged {
+            ""
+        } else {
+            " (NOT converged)"
+        },
+        fmt_t(crossing(&prof, 0, 0.5), "helix = 1/2"),
+        fmt_t(heat_capacity_peak(&prof), "Cv peak"),
+        path.display()
+    );
     Ok(())
 }
 

@@ -9,7 +9,29 @@
 //! Whether a kernel runs in parallel is decided from the amount of work alone (never from the
 //! hardware), for the same reason.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
+
+thread_local! {
+    static IN_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// True on threads that are themselves parallel workers (chunk workers or replica threads).
+pub fn in_worker() -> bool {
+    IN_WORKER.with(Cell::get)
+}
+
+/// Run `f` with the current thread marked as a parallel worker.
+///
+/// Kernels called inside `f` evaluate their chunks serially rather than spawning nested threads,
+/// which avoids oversubscription (for example 8 replica threads × 12 kernel threads). The chunk
+/// decomposition is unchanged, so results stay bit-identical.
+pub fn as_worker<R>(f: impl FnOnce() -> R) -> R {
+    let prev = IN_WORKER.with(|w| w.replace(true));
+    let out = f();
+    IN_WORKER.with(|w| w.set(prev));
+    out
+}
 
 /// Number of chunks every parallel kernel is split into.
 pub const CHUNKS: usize = 16;
@@ -41,7 +63,7 @@ where
     F: Fn(usize) -> T + Sync,
 {
     let nt = threads().min(n_chunks).max(1);
-    if nt == 1 {
+    if nt == 1 || in_worker() {
         return (0..n_chunks).map(&f).collect();
     }
     let mut slots: Vec<Option<T>> = (0..n_chunks).map(|_| None).collect();
@@ -50,10 +72,12 @@ where
             .map(|w| {
                 let f = &f;
                 s.spawn(move || {
-                    (w..n_chunks)
-                        .step_by(nt)
-                        .map(|k| (k, f(k)))
-                        .collect::<Vec<_>>()
+                    as_worker(|| {
+                        (w..n_chunks)
+                            .step_by(nt)
+                            .map(|k| (k, f(k)))
+                            .collect::<Vec<_>>()
+                    })
                 })
             })
             .collect();
@@ -105,6 +129,23 @@ mod tests {
     fn map_chunks_preserves_order() {
         let v = map_chunks(CHUNKS, |k| k * k);
         assert_eq!(v, (0..CHUNKS).map(|k| k * k).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn nested_map_chunks_runs_serially_with_identical_results() {
+        let outer = map_chunks(4, |a| {
+            assert!(threads() == 1 || in_worker());
+            map_chunks(CHUNKS, move |k| (a * 100 + k) as f64 * 0.1)
+                .iter()
+                .sum::<f64>()
+        });
+        let serial: Vec<f64> = (0..4)
+            .map(|a| (0..CHUNKS).map(|k| (a * 100 + k) as f64 * 0.1).sum::<f64>())
+            .collect();
+        assert_eq!(outer, serial);
+        assert!(!in_worker());
+        assert!(as_worker(in_worker));
+        assert!(!in_worker());
     }
 
     #[test]

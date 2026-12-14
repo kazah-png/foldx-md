@@ -1933,6 +1933,265 @@ fn fig_scaling(out: &Path) -> std::io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Figure 9: helix–coil thermodynamics from REMC + WHAM
+// ---------------------------------------------------------------------------------------------
+
+struct Melt {
+    prof: Vec<analysis::ThermoPoint>,
+    err: Vec<analysis::ThermoPoint>,
+    temps: Vec<f64>,
+    direct: Vec<f64>,
+    t_half: Option<f64>,
+}
+
+/// 12-replica REMC (250–800 K) of Ala12 started, like the CLI, from a FIRE-relaxed extended chain.
+fn melt(idealize: bool) -> Melt {
+    use analysis::thermo::{block_errors, crossing, pooled, profile, Wham};
+    let mut p = Peptide::build("AAAAAAAAAAAA", &Conformation::Extended).unwrap();
+    let ff = ForceField::new(&p.topology, ForceFieldSettings::distance_dependent());
+    let mut nl = ff.neighbor_list();
+    integrator::fire(&ff, &mut p.positions, &mut nl, &FireSettings::default());
+    let s = RemcSettings {
+        n_replicas: 12,
+        t_min: 250.0,
+        t_max: 800.0,
+        cycles: 600,
+        seed: 2024,
+        idealize_geometry: idealize,
+        ..Default::default()
+    };
+    let (mut e, mut h) = (vec![Vec::new(); 12], vec![Vec::new(); 12]);
+    let res = integrator::replica_exchange(&ff, &p.topology, &p.positions, &s, |pr| {
+        if pr.cycle >= s.cycles / 5 {
+            for (k, r) in pr.replicas.iter().enumerate() {
+                e[k].push(r.energy);
+                h[k].push(assign_secondary_structure(&p.topology, &r.positions).helix_fraction());
+            }
+        }
+    });
+    let w = Wham::new(&res.temperatures, &e).unwrap();
+    let prof = profile(&w, &[pooled(&h)], 111);
+    let err = block_errors(&res.temperatures, &e, &[h.clone()], 5, 111).unwrap();
+    let direct = h
+        .iter()
+        .map(|v| v.iter().sum::<f64>() / v.len() as f64)
+        .collect();
+    let t_half = crossing(&prof, 0, 0.5);
+    Melt {
+        prof,
+        err,
+        temps: res.temperatures,
+        direct,
+        t_half,
+    }
+}
+
+fn band(svg: &mut Svg, ax: &Axes, xs: &[f64], lo: &[f64], hi: &[f64], fill: &str) {
+    let mut d = String::new();
+    for (x, y) in xs.iter().zip(hi) {
+        let (px, py) = ax.pt(*x, *y);
+        let _ = write!(d, "{px:.1},{py:.1} ");
+    }
+    for (x, y) in xs.iter().zip(lo).rev() {
+        let (px, py) = ax.pt(*x, *y);
+        let _ = write!(d, "{px:.1},{py:.1} ");
+    }
+    svg.raw(format!(
+        r##"<polygon points="{}" fill="{fill}" fill-opacity="0.22" stroke="none"/>"##,
+        d.trim_end()
+    ));
+}
+
+fn fig_melting(out: &Path) -> std::io::Result<()> {
+    let m = melt(true);
+    let raw = melt(false);
+    let (w, h) = (900.0, 500.0);
+    let mut svg = Svg::new(
+        w,
+        h,
+        "FOLDX-MD helix-coil transition of Ace-Ala12-Nme from REMC and WHAM",
+    );
+    svg.heading(
+        "Helix–coil transition from replica exchange + WHAM",
+        "Ace-(Ala)₁₂-Nme, ε = 4r · 12 replicas 250–800 K, 600 cycles · binless WHAM/MBAR · bands: ±2σ from 5 time blocks",
+    );
+    let xs: Vec<f64> = m.prof.iter().map(|p| p.temperature).collect();
+    let xt: Vec<f64> = (0..=6)
+        .map(|k| 200.0 + 100.0 * k as f64)
+        .filter(|t| (250.0..=800.0).contains(t))
+        .collect();
+
+    // Helix fraction.
+    let ax = Axes {
+        x: 92.0,
+        y: 92.0,
+        w: 370.0,
+        h: 320.0,
+        x0: 250.0,
+        x1: 800.0,
+        y0: 0.0,
+        y1: 1.0,
+    };
+    let yt = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0];
+    ax.draw(
+        &mut svg,
+        &xt,
+        100.0,
+        &yt,
+        0.2,
+        "temperature (K)",
+        "α-helix fraction (DSSP)",
+        true,
+    );
+    let hv: Vec<f64> = m.prof.iter().map(|p| p.observables[0]).collect();
+    let he: Vec<f64> = m.err.iter().map(|p| 2.0 * p.observables[0]).collect();
+    let lo: Vec<f64> = hv.iter().zip(&he).map(|(v, e)| v - e).collect();
+    let hi: Vec<f64> = hv.iter().zip(&he).map(|(v, e)| v + e).collect();
+    band(&mut svg, &ax, &xs, &lo, &hi, PRIMARY);
+    svg.line(
+        ax.pt(250.0, 0.5),
+        ax.pt(800.0, 0.5),
+        "#8A96A3",
+        1.0,
+        Some("4 4"),
+    );
+    let rv: Vec<f64> = raw.prof.iter().map(|p| p.observables[0]).collect();
+    ax.series(
+        &mut svg,
+        &xs,
+        &rv,
+        ACCENT,
+        2.0,
+        r##"stroke-dasharray="7 5""##,
+    );
+    ax.series(&mut svg, &xs, &hv, PRIMARY, 2.6, "");
+    for (t, v) in m.temps.iter().zip(&m.direct) {
+        let (x, y) = ax.pt(*t, *v);
+        svg.raw(format!(r##"<circle cx="{x:.1}" cy="{y:.1}" r="4.2" fill="#FFFFFF" stroke="{PRIMARY}" stroke-width="1.8"/>"##));
+    }
+    if let Some(t) = m.t_half {
+        let (x, y) = ax.pt(t, 0.5);
+        svg.line((x, y), (x, ax.y + ax.h), PRIMARY, 1.2, Some("3 3"));
+        svg.text(
+            x + 6.0,
+            y - 8.0,
+            12.5,
+            "start",
+            "700",
+            PRIMARY,
+            &format!("T½ = {t:.0} K"),
+        );
+    }
+    if let Some(t) = raw.t_half {
+        let (x, y) = ax.pt(t, 0.5);
+        svg.text(
+            x - 6.0,
+            y + 18.0,
+            12.0,
+            "end",
+            "600",
+            ACCENT,
+            &format!("T½ = {t:.0} K"),
+        );
+    }
+    // Legend.
+    let (lx, ly) = (ax.x + 14.0, ax.y + ax.h - 64.0);
+    svg.line((lx, ly), (lx + 24.0, ly), PRIMARY, 2.6, None);
+    svg.text(
+        lx + 30.0,
+        ly + 4.0,
+        12.0,
+        "start",
+        "400",
+        TEXT,
+        "WHAM, ideal covalent geometry",
+    );
+    svg.raw(format!(r##"<circle cx="{:.1}" cy="{:.1}" r="4.2" fill="#FFFFFF" stroke="{PRIMARY}" stroke-width="1.8"/>"##, lx + 12.0, ly + 20.0));
+    svg.text(
+        lx + 30.0,
+        ly + 24.0,
+        12.0,
+        "start",
+        "400",
+        TEXT,
+        "replica averages",
+    );
+    svg.line(
+        (lx, ly + 40.0),
+        (lx + 24.0, ly + 40.0),
+        ACCENT,
+        2.0,
+        Some("7 5"),
+    );
+    svg.text(
+        lx + 30.0,
+        ly + 44.0,
+        12.0,
+        "start",
+        "400",
+        TEXT,
+        "FIRE-relaxed geometry (τ biased)",
+    );
+
+    // Heat capacity.
+    let cv: Vec<f64> = m.prof.iter().map(|p| p.heat_capacity * 1000.0).collect();
+    let ce: Vec<f64> = m
+        .err
+        .iter()
+        .map(|p| 2.0 * p.heat_capacity * 1000.0)
+        .collect();
+    let (_, cmax) = min_max(cv.iter().zip(&ce).flat_map(|(v, e)| [v - e, v + e]));
+    let (y0, y1, yt2, ys) = nice_ticks(0.0, cmax, 5);
+    let ax2 = Axes {
+        x: 560.0,
+        y: 92.0,
+        w: 310.0,
+        h: 320.0,
+        x0: 250.0,
+        x1: 800.0,
+        y0,
+        y1,
+    };
+    ax2.draw(
+        &mut svg,
+        &xt,
+        100.0,
+        &yt2,
+        ys,
+        "temperature (K)",
+        "C_v (cal mol⁻¹ K⁻¹)",
+        true,
+    );
+    let lo: Vec<f64> = cv.iter().zip(&ce).map(|(v, e)| v - e).collect();
+    let hi: Vec<f64> = cv.iter().zip(&ce).map(|(v, e)| v + e).collect();
+    band(&mut svg, &ax2, &xs, &lo, &hi, PURPLE);
+    ax2.series(&mut svg, &xs, &cv, PURPLE, 2.6, "");
+    let note = match analysis::heat_capacity_peak(&m.prof) {
+        Some(t) => format!("broad C_v maximum near {t:.0} K"),
+        None => "no interior C_v maximum in the ladder".to_string(),
+    };
+    svg.text(
+        ax2.x + 12.0,
+        ax2.y + 20.0,
+        12.0,
+        "start",
+        "600",
+        TEXT,
+        &note,
+    );
+    svg.text(
+        w / 2.0,
+        h - 18.0,
+        12.5,
+        "middle",
+        "400",
+        MUTED,
+        "A 12-residue helix melts gradually (weak cooperativity); the high midpoint reflects the model’s helix bias.",
+    );
+    svg.save(&out.join("melting.svg"))
+}
+
+// ---------------------------------------------------------------------------------------------
 
 fn main() -> std::io::Result<()> {
     let out = std::env::args()
@@ -1964,6 +2223,9 @@ fn main() -> std::io::Result<()> {
     fig_hairpin(&out)?;
     step("trpzip2 hairpin", t);
     fig_scaling(&out)?;
+    let t = Instant::now();
+    fig_melting(&out)?;
+    step("helix-coil thermodynamics", t);
     println!("done in {:.1} s", t0.elapsed().as_secs_f64());
     Ok(())
 }

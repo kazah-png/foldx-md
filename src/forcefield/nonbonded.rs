@@ -16,6 +16,12 @@ use crate::parallel;
 
 /// Verlet neighbour list (pairs within r_c + skin), rebuilt automatically when any atom has
 /// moved more than skin/2 since the last build.
+///
+/// When the whole molecule fits inside r_c + skin (always the case with Generalized Born, whose
+/// cut-off is effectively infinite) the list holds *every* non-excluded pair and is flagged
+/// complete. It then stays valid however far atoms move, as long as the bounding-box diagonal
+/// remains below r_c + skin, so the O(N²) rebuilds triggered by large Monte Carlo pivot moves are
+/// skipped.
 #[derive(Clone, Debug)]
 pub struct NeighborList {
     pub cutoff: f64,
@@ -24,6 +30,20 @@ pub struct NeighborList {
     reference: Vec<Vec3>,
     cells: Vec<Vec<u32>>,
     builds: usize,
+    complete: bool,
+}
+
+/// Length of the diagonal of the axis-aligned bounding box of `pos`.
+fn bbox_diagonal(pos: &[Vec3]) -> f64 {
+    let Some(&first) = pos.first() else {
+        return 0.0;
+    };
+    let (mut lo, mut hi) = (first, first);
+    for p in pos {
+        lo = Vec3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+        hi = Vec3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+    }
+    (hi - lo).norm()
 }
 
 impl NeighborList {
@@ -35,6 +55,7 @@ impl NeighborList {
             reference: Vec::new(),
             cells: Vec::new(),
             builds: 0,
+            complete: false,
         }
     }
 
@@ -48,14 +69,25 @@ impl NeighborList {
         self.builds
     }
 
+    /// Whether the last build contained every non-excluded pair (molecule inside r_c + skin).
+    pub fn is_complete(&self) -> bool {
+        self.complete
+    }
+
     /// Force a rebuild at the next update.
     pub fn invalidate(&mut self) {
         self.reference.clear();
+        self.complete = false;
     }
 
     pub fn needs_rebuild(&self, pos: &[Vec3]) -> bool {
         if self.reference.len() != pos.len() {
             return true;
+        }
+        if self.complete {
+            // Every pair is listed; only a molecule outgrowing r_list can invalidate the list.
+            let d = bbox_diagonal(pos);
+            return d.is_nan() || d >= self.cutoff + self.skin;
         }
         let limit2 = 0.25 * self.skin * self.skin;
         pos.iter()
@@ -83,6 +115,7 @@ impl NeighborList {
         self.reference.clear();
         self.reference.extend_from_slice(pos);
         self.builds += 1;
+        self.complete = false;
         if n < 2 {
             return;
         }
@@ -91,6 +124,8 @@ impl NeighborList {
             // Non-finite coordinates (diverged trajectory): no pairs; energies will report NaN.
             return;
         }
+        // Strictly inside r_list ⇒ every pair passes the distance test below.
+        self.complete = bbox_diagonal(pos) < self.cutoff + self.skin;
         let span = excluded
             .iter()
             .enumerate()
@@ -394,6 +429,37 @@ mod tests {
             }
         }
         assert_eq!(got, brute);
+        assert!(!nl.is_complete());
+    }
+
+    #[test]
+    fn complete_list_survives_large_moves_until_the_molecule_outgrows_it() {
+        let mut pos: Vec<Vec3> = (0..40)
+            .map(|i| {
+                Vec3::new(
+                    (i % 4) as f64 * 3.0,
+                    ((i / 4) % 5) as f64 * 3.0,
+                    (i / 20) as f64 * 3.0,
+                )
+            })
+            .collect();
+        let excluded = vec![Vec::new(); pos.len()];
+        let mut nl = NeighborList::new(999.0, 2.0);
+        assert!(nl.update(&pos, &excluded));
+        assert!(nl.is_complete());
+        assert_eq!(nl.pairs().len(), 40 * 39 / 2);
+        // A 6 Å displacement (≫ skin/2) would normally force a rebuild.
+        pos[7] += Vec3::new(6.0, -6.0, 6.0);
+        assert!(!nl.needs_rebuild(&pos));
+        assert!(!nl.update(&pos, &excluded));
+        assert_eq!(nl.builds(), 1);
+        // Outgrowing r_c + skin invalidates the completeness guarantee.
+        pos[0] = Vec3::new(5000.0, 0.0, 0.0);
+        assert!(nl.needs_rebuild(&pos));
+        // A finite cut-off never yields a complete list for an extended system.
+        let mut short = NeighborList::new(4.0, 1.0);
+        short.build(&pos, &excluded);
+        assert!(!short.is_complete());
     }
 
     #[test]

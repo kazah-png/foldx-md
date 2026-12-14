@@ -115,7 +115,7 @@ impl GeneralizedBorn {
     /// Effective Born radii R_i and the chain factors dR_i/dI_i.
     pub fn born_radii(&self, pos: &[Vec3]) -> (Vec<f64>, Vec<f64>) {
         let rows = self.row_chunks(pos.len());
-        self.born_radii_chunked(pos, &rows, false).0
+        self.born_radii_chunked::<false>(pos, &rows).0
     }
 
     /// Row ranges of the pair triangle: one chunk for small systems, [`parallel::CHUNKS`]
@@ -134,11 +134,13 @@ impl GeneralizedBorn {
     /// (dH_ij/dr, dH_ji/dr) in the pair order of each row chunk, so the force pass never
     /// re-evaluates the HCT integrals.
     #[allow(clippy::type_complexity)]
-    fn born_radii_chunked(
+    ///
+    /// `KEEP` is a const generic so that the energy-only instantiation lets the compiler drop the
+    /// derivative arithmetic of the HCT integrals entirely.
+    fn born_radii_chunked<const KEEP: bool>(
         &self,
         pos: &[Vec3],
         rows: &[std::ops::Range<usize>],
-        keep_cache: bool,
     ) -> ((Vec<f64>, Vec<f64>), Vec<Vec<(f64, f64)>>) {
         let p = &self.params;
         let n = pos.len();
@@ -159,7 +161,7 @@ impl GeneralizedBorn {
                     let (hji, dji) = hct_integral(r, rho_off[j], sr[i]);
                     integral[i] += hij;
                     integral[j] += hji;
-                    if keep_cache {
+                    if KEEP {
                         cache.push((dij, dji));
                     }
                 }
@@ -190,12 +192,47 @@ impl GeneralizedBorn {
         ((big_r, dr_di), caches)
     }
 
+    /// (polar, non-polar) solvation energies without forces.
+    ///
+    /// Skips the dH/dr cache and the chain-rule pass through the Born radii, which exist only
+    /// for forces. This is the hot path of Monte Carlo, which needs energies alone. The values are
+    /// bit-identical to [`compute`](Self::compute): same chunks, same accumulation order.
+    pub fn energy(&self, pos: &[Vec3]) -> (f64, f64) {
+        let p = &self.params;
+        let n = pos.len();
+        let rows = self.row_chunks(n);
+        let ((big_r, _), _) = self.born_radii_chunked::<false>(pos, &rows);
+        let pref = -COULOMB_CONSTANT * (1.0 / p.solute_dielectric - 1.0 / p.solvent_dielectric);
+        let pass1 = parallel::map_chunks(rows.len(), |k| {
+            let mut polar = Accumulator::default();
+            let mut nonpolar = Accumulator::default();
+            self.pair_pass::<false>(
+                pos,
+                rows[k].clone(),
+                &big_r,
+                pref,
+                &mut [],
+                &mut [],
+                &mut polar,
+                &mut nonpolar,
+            );
+            (polar.value(), nonpolar.value())
+        });
+        let mut polar = Accumulator::default();
+        let mut nonpolar = Accumulator::default();
+        for (ep, enp) in pass1 {
+            polar.add(ep);
+            nonpolar.add(enp);
+        }
+        (polar.value(), nonpolar.value())
+    }
+
     /// Accumulate forces into `forces`; returns (polar, non-polar) solvation energies.
     pub fn compute(&self, pos: &[Vec3], forces: &mut [Vec3]) -> (f64, f64) {
         let p = &self.params;
         let n = pos.len();
         let rows = self.row_chunks(n);
-        let ((big_r, dr_di), caches) = self.born_radii_chunked(pos, &rows, true);
+        let ((big_r, dr_di), caches) = self.born_radii_chunked::<true>(pos, &rows);
         let pref = -COULOMB_CONSTANT * (1.0 / p.solute_dielectric - 1.0 / p.solvent_dielectric);
 
         // Pass 1 (per row chunk): energies, direct forces and ∂E/∂R_i.
@@ -204,7 +241,7 @@ impl GeneralizedBorn {
             let mut de_dr = vec![0.0; n];
             let mut polar = Accumulator::default();
             let mut nonpolar = Accumulator::default();
-            self.pair_pass(
+            self.pair_pass::<true>(
                 pos,
                 rows[k].clone(),
                 &big_r,
@@ -258,8 +295,10 @@ impl GeneralizedBorn {
         (polar.value(), nonpolar.value())
     }
 
-    /// Self, non-polar and pair terms for the rows `rows` of the pair triangle.
-    fn pair_pass(
+    /// Self, non-polar and pair terms for the rows `rows` of the pair triangle. With
+    /// `FORCES = false` only the energies are accumulated (`forces` and `de_dr` are untouched).
+    #[allow(clippy::too_many_arguments)]
+    fn pair_pass<const FORCES: bool>(
         &self,
         pos: &[Vec3],
         rows: std::ops::Range<usize>,
@@ -276,7 +315,9 @@ impl GeneralizedBorn {
             let qi = self.charges[i];
             if qi != 0.0 {
                 polar.add(0.5 * pref * qi * qi / big_r[i]);
-                de_dr[i] -= 0.5 * pref * qi * qi / (big_r[i] * big_r[i]);
+                if FORCES {
+                    de_dr[i] -= 0.5 * pref * qi * qi / (big_r[i] * big_r[i]);
+                }
             }
             if p.surface_tension > 0.0 {
                 let rho_off = self.radii[i] - p.offset;
@@ -289,7 +330,9 @@ impl GeneralizedBorn {
                     * r6
                     * r6;
                 nonpolar.add(e);
-                de_dr[i] -= 6.0 * e / big_r[i];
+                if FORCES {
+                    de_dr[i] -= 6.0 * e / big_r[i];
+                }
             }
             if qi == 0.0 {
                 continue;
@@ -307,6 +350,9 @@ impl GeneralizedBorn {
                 let f = f2.sqrt();
                 let e = pref * qi * qj / f;
                 polar.add(e);
+                if !FORCES {
+                    continue;
+                }
                 let de_df = -e / f;
                 // ∂f/∂r · r̂ = d (1 − e^{−D}/4) / f
                 let g = d * (de_df * (1.0 - 0.25 * ex) / f);

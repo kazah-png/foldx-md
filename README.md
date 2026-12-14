@@ -35,11 +35,11 @@ $ cargo run --release -- --seq AAAAAAAAAAAA --steps 20000 --out trajectory.pdb -
 [1] build        E =      161.270 kcal/mol   Rg = 12.59 Å   DSSP ------------
 [2] packing      E =      161.270 kcal/mol   (0 rotamer changes in 1 sweeps)
 [3] FIRE         E =       70.913 kcal/mol   |F|max = 0.993  (140 steps, converged = true)
-[4] REMC         E_best =    11.408 kcal/mol   8 replicas 280-450 K, 600000 moves in 5.20 s
-[5] L-BFGS       E =       -3.076 kcal/mol   |F|max = 0.0477  (458 steps)   DSSP HHHHHHHHHHHT
-[6] equilibrate  5000 steps: heat 50 → 300 K, hold <T> = 291.9 K  (0.22 s)
-[7] Langevin MD  20000 steps × 1 fs = 20.0 ps at 300 K  (<T> = 298.3 K, 2027.0 ns/day, 202 nlist builds)
-  Ramachandran : αR 12/12  β 0  PPII 0  αL 0  other 0   <φ,ψ>_αR = (-76.2°, -30.5°)
+[4] REMC         E_best =    17.364 kcal/mol   8 replicas 280-450 K, 600000 moves in 5.18 s
+[5] L-BFGS       E =       -3.076 kcal/mol   |F|max = 0.0440  (252 steps)   DSSP HHHHHHHHHHHT
+[6] equilibrate  5000 steps: heat 50 → 300 K, hold <T> = 288.1 K  (0.20 s)
+[7] Langevin MD  20000 steps × 1 fs = 20.0 ps at 300 K  (<T> = 305.9 K, 2071.4 ns/day, 202 nlist builds)
+  Ramachandran : αR 12/12  β 0  PPII 0  αL 0  other 0   <φ,ψ>_αR = (-75.9°, -24.4°)
 ```
 
 ## Gallery
@@ -51,8 +51,8 @@ Every figure below is computed by the engine and drawn as plain SVG by
 cargo run --release --example figures        # writes docs/img/*.svg
 ```
 
-**Folding pipeline.** From an extended chain to a helix: a nucleus forms within about ten REMC cycles,
-then propagates. Each panel shows E, Rg, helix content and i→i+4 H-bonds.
+**Folding pipeline.** From an extended chain to a helix: a helical nucleus appears within about ten REMC
+cycles and propagates to more than half the chain by cycle ~25. Each panel shows E, Rg, helix content and i→i+4 H-bonds.
 
 <p align="center"><img src="docs/img/folding_stages.svg" width="100%" alt="Four panels: extended chain, REMC nucleation, refined helix, helix after 20 ps of MD, each with a DSSP strip"/></p>
 
@@ -60,6 +60,13 @@ then propagates. Each panel shows E, Rg, helix content and i→i+4 H-bonds.
 assignment of the 280 K replica across 300 exchange cycles.
 
 <p align="center"><img src="docs/img/remc_trace.svg" width="100%" alt="REMC energy, RMSD and DSSP heat map versus exchange cycle"/></p>
+
+**Helix–coil thermodynamics.** Every replica's samples are reweighted with binless WHAM onto a
+continuous temperature axis, with ±2σ block-averaging bands. The dashed curve shows a bias found and
+fixed in this release. Torsional MC freezes bond angles, so starting from a FIRE-relaxed extended chain
+(τ opened by 1.7°) lowers the melting midpoint by 160 K. REMC now starts from ideal covalent geometry.
+
+<p align="center"><img src="docs/img/melting.svg" width="100%" alt="Helix fraction and heat capacity of Ala12 versus temperature from REMC and WHAM, with error bands and the biased curve"/></p>
 
 <table>
 <tr>
@@ -117,11 +124,12 @@ Langevin dynamics, replica exchange and quaternion Kabsch alignment.
 | Topology | Bonds, angles, propers, impropers, 1-4 pairs, exclusions, H-bond donors/acceptors and rigid-pivot torsion sets derived automatically from the bond graph |
 | Force field | Harmonic bonds/angles, Fourier torsions (ff99SB φ/ψ), impropers, LJ 12-6, Coulomb with ε = 4r or constant ε, 12 Å shifted force, DREIDING-type H-bond |
 | Implicit solvent | Distance-dependent dielectric ε = 4r (fast) or **Generalized Born OBC2 + ACE non-polar term** with exact two-pass Born-radius forces |
-| Neighbour search | O(N) cell list → Verlet list with 2 Å skin, automatic displacement-triggered rebuilds |
-| Parallelism | Deterministic multi-threaded non-bonded and GB kernels: a fixed number of chunks reduced in order, bit-identical on any machine; up to 5× faster GB for 300-residue proteins |
+| Neighbour search | O(N) cell list → Verlet list with 2 Å skin, automatic displacement-triggered rebuilds; complete lists (GB) are never rebuilt needlessly |
+| Parallelism | Deterministic multi-threaded non-bonded and GB kernels: a fixed number of chunks reduced in order, bit-identical on any machine; up to 5× faster GB for 300-residue proteins; no nested oversubscription inside replica threads |
 | Minimisers | FIRE (clash removal), L-BFGS (two-loop, Armijo), steepest descent |
 | Dynamics | Velocity Verlet, RATTLE on X–H bonds (2 fs), Langevin O-step thermostat, Maxwell–Boltzmann initialisation, heating/equilibration ramp before production |
-| Sampling | Torsional pivot / crankshaft / χ moves, Metropolis, simulated annealing, multi-threaded parallel tempering |
+| Sampling | Torsional pivot / crankshaft / χ moves, Metropolis, simulated annealing, multi-threaded parallel tempering from ideal covalent geometry; energy-only moves (1.5× faster with GB) |
+| Thermodynamics | **Binless WHAM / MBAR** over all replicas: ⟨E⟩, C_v, helix fraction, H-bonds and Rg at any temperature in the ladder, with block-averaged errors (`--thermo`) |
 | Analysis | Quaternion Kabsch RMSD, radius of gyration, DSSP (H/G/I/E/B/T), Ramachandran basins, MolProbity-style clash audit |
 | I/O | Multi-model PDB writer (MODEL/ATOM/TER/ENDMDL/CONECT/END) and reader (restart from any frame, sequence inference), CSV telemetry |
 
@@ -134,12 +142,15 @@ cargo build --release
 ./target/release/foldx-md --seq AAAAAAAAAAAA --solvent gb            # Generalized Born OBC2
 ./target/release/foldx-md --pdb trajectory.pdb --mc-cycles 0 --steps 50000   # continue from last frame
 ./target/release/foldx-md --seq SWTWENGKWTWK --start hairpin --solvent gb --mc-cycles 0   # trpzip2 hairpin MD
+./target/release/foldx-md --seq AAAAAAAAAAAA --replicas 12 --tmin 250 --tmax 800 --mc-cycles 600 \
+    --steps 0 --thermo thermo.csv                                     # helix–coil melting curve
 ./target/release/foldx-md --help
 ```
 
 Key options: `--solvent eps4r|gb`, `--pdb FILE [--model N]`, `--mc-cycles`, `--mc-steps`, `--replicas`, `--tmin`/`--tmax` (REMC); `--steps`, `--dt`
 (2 fs enables RATTLE), `--temp`, `--friction` (0 = NVE), `--equil` (MD); `--frame-every`, `--seed`,
-`--start extended|helix|beta|ppii|hairpin`. Set `FOLDX_THREADS=N` to limit worker threads.
+`--start extended|helix|beta|ppii|hairpin`, `--thermo FILE [--burn-in FRAC]` (WHAM thermodynamics from all replicas).
+Set `FOLDX_THREADS=N` to limit worker threads.
 
 Open the trajectory with `pymol trajectory.pdb` (use `set all_states, off` and the movie controls) or
 `chimerax trajectory.pdb` (`coordset #1`).
@@ -158,7 +169,7 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
 
 ## Verification
 
-`cargo test --release` (≈ 45 s) runs 62 tests, including:
+`cargo test --release` (≈ 60 s) runs 75 tests, including:
 
 | Test | Criterion | Result |
 |---|---|---|
@@ -170,6 +181,7 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
 | `test_parallel` | chunked parallel kernels vs serial (GB and ε = 4r), reproducibility, FD spot check | identical energies; max ΔF 2 × 10⁻¹¹; bit-reproducible |
 | `test_thermostat` | heating ramp, then 20 ps of Langevin production at 300 K | production ⟨T⟩ = 298.9 K (vs 150 K without equilibration) |
 | `test_hairpin` | hairpin template, rotamer packing, trpzip2 GB dynamics | DSSP `EEEEETTEEEEE` with 6 cross-strand H-bonds; trpzip2 clashes 134 → 9 before minimisation; hairpin stable for 10 ps |
+| `test_thermo` | WHAM vs exact ensembles (harmonic oscillator, two-state Schottky); Ala12 REMC from two starts | free energies to 0.005, C_v to 1.5 %, Schottky C_v peak to 0.13 K; helix and extended starts agree within block errors |
 
 <p align="center"><img src="docs/img/force_gradients.svg" width="100%" alt="Parity plot of analytical versus finite-difference forces and histogram of their differences, all below 1e-6"/></p>
 
@@ -185,6 +197,8 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
   which is ideal for peptides and small proteins but grows quadratically with system size.
 * Non-periodic, single-chain peptides with neutral His (Nδ1-H) and charged Asp/Glu/Lys/Arg.
 * At 2 fs only X–H bonds are constrained; NVE drift there is ~10⁻³ (documented in the tests).
+* Torsional MC samples dihedral space at fixed (ideal) bond lengths and angles without a Fixman
+  correction; thermodynamics refer to that model.
 * **Helix bias.** After minimisation the α-helix lies below a well-formed β-hairpin for every sequence
   tested, including hairpin-forming peptides:
 
@@ -194,8 +208,18 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
   | GB1 41–56 | −20 kcal/mol | −32 kcal/mol |
 
   REMC therefore folds helices de novo but not hairpins. A pre-formed trpzip2 hairpin is kinetically
-  stable in GB dynamics, but frays at the turn with ε = 4r. Rebalancing (backbone φ/ψ torsions for
-  β-branched residues, H-bond strength, aromatic cross-strand packing) is on the roadmap.
+  stable in GB dynamics, but frays at the turn with ε = 4r.
+
+  The energy decomposition shows that no single term is to blame:
+
+  * Backbone torsions favour the helix by 1–27 kcal/mol, depending on the peptide and solvent.
+  * Van der Waals packing favours the more compact helix.
+  * With GB, Coulomb and polar solvation largely cancel.
+  * Removing the directional H-bond term entirely shrinks the trpzip2 gap only from −33 to
+    −27 kcal/mol (GB).
+
+  The same bias makes Ala12 melt at T½ ≈ 546 K (`--thermo`), far above experiment. Rebalancing (backbone
+  φ/ψ torsions for β-branched residues, aromatic cross-strand packing) is on the roadmap.
 
 ## License
 

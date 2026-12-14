@@ -381,6 +381,44 @@ impl Peptide {
         Ok(Self::build_from_templates(&residues, &bb, &chis))
     }
 
+    /// Rebuild `pos` with ideal covalent geometry, keeping every rotatable torsion, and
+    /// superimpose the result onto `pos`.
+    ///
+    /// The ideal geometry uses the builder's Engh–Huber bond lengths and angles and planar trans
+    /// peptides. Every rotatable torsion (φ, ψ, χ) keeps its value from `pos`.
+    ///
+    /// Torsion-space methods (Monte Carlo) freeze bond lengths and angles, so they inherit the
+    /// covalent geometry of their starting structure. Cartesian minimisation of an extended chain
+    /// relaxes the backbone angle τ = N–Cα–C toward extended-state values (≈ +1.7° for
+    /// Ace-Ala₁₂-Nme with FIRE). Freezing that geometry penalises helices: at 250 K the helix
+    /// fraction drops from 0.91 to 0.69. Idealising first removes this conformation-dependent bias.
+    ///
+    /// Fails if `top` was not produced by [`Peptide::build`] for its own sequence.
+    pub fn idealize(top: &Topology, pos: &[Vec3]) -> Result<Vec<Vec3>, FoldxError> {
+        let ideal = Peptide::build(&top.sequence(), &Conformation::Extended)?;
+        if ideal.topology.n_atoms() != top.n_atoms()
+            || pos.len() != top.n_atoms()
+            || ideal.topology.rotatable.len() != top.rotatable.len()
+            || ideal
+                .topology
+                .rotatable
+                .iter()
+                .zip(&top.rotatable)
+                .any(|(a, b)| a.atoms != b.atoms)
+        {
+            return Err(FoldxError::new(
+                "idealize: topology does not match the builder topology of its sequence",
+            ));
+        }
+        let mut out = ideal.positions;
+        for t in &top.rotatable {
+            let delta = t.value(pos) - t.value(&out);
+            t.rotate(&mut out, delta);
+        }
+        let fit = crate::analysis::superpose(&out, pos);
+        Ok(out.iter().map(|&p| fit.apply(p)).collect())
+    }
+
     /// Build from explicit templates, backbone dihedrals and χ angles (all in degrees).
     pub fn build_from_templates(
         seq: &[&'static AminoAcid],
@@ -889,6 +927,54 @@ mod tests {
         assert_eq!(p.topology.bonds.len(), 23); // acyclic: atoms − 1
         assert_eq!(p.topology.donors.len(), 4);
         assert_eq!(p.topology.acceptors.len(), 4);
+    }
+
+    #[test]
+    fn idealize_restores_covalent_geometry_and_keeps_torsions() {
+        let seq = "ACDEFGHIKLMNPQRSTVWY";
+        let ideal = Peptide::build(seq, &Conformation::AlphaHelix).unwrap();
+        let t = &ideal.topology;
+        // Idempotent on an ideal structure.
+        let same = Peptide::idealize(t, &ideal.positions).unwrap();
+        let dev = same
+            .iter()
+            .zip(&ideal.positions)
+            .map(|(a, b)| a.distance(*b))
+            .fold(0.0, f64::max);
+        assert!(dev < 1e-8, "idempotence {dev}");
+        // Deterministic ±0.1 Å perturbation of every atom (distorts bonds, angles and torsions).
+        let mut state = 12345u64;
+        let mut rnd = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 11) as f64 / (1u64 << 53) as f64 - 0.5) * 0.2
+        };
+        let distorted: Vec<Vec3> = ideal
+            .positions
+            .iter()
+            .map(|p| *p + Vec3::new(rnd(), rnd(), rnd()))
+            .collect();
+        let fixed = Peptide::idealize(t, &distorted).unwrap();
+        for rt in &t.rotatable {
+            let want = rt.value(&distorted);
+            let got = rt.value(&fixed);
+            let d = (got - want + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU)
+                - std::f64::consts::PI;
+            assert!(d.abs() < 1e-9, "torsion {:?}: {d}", rt.kind);
+        }
+        for &[i, j] in &t.bonds {
+            let (a, b) = (
+                fixed[i].distance(fixed[j]),
+                ideal.positions[i].distance(ideal.positions[j]),
+            );
+            assert!((a - b).abs() < 1e-9, "bond {i}-{j}: {a} vs {b}");
+        }
+        for &[i, j, k] in &t.angles {
+            let a = bond_angle(fixed[i], fixed[j], fixed[k]);
+            let b = bond_angle(ideal.positions[i], ideal.positions[j], ideal.positions[k]);
+            assert!((a - b).abs() < 1e-9, "angle {i}-{j}-{k}");
+        }
     }
 
     #[test]
