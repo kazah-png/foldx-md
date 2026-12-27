@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- Offline documentation integrity checks for local links and SVG XML;
+  six portable fixture tests. No changes to the Rust package or results.
+
 ## [0.4.0] — 2026-12-14
 
 ### Added

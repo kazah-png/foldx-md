@@ -221,6 +221,22 @@ let res = replica_exchange(&ff, &p.topology, &p.positions, &RemcSettings::defaul
   The same bias makes Ala12 melt at T½ ≈ 546 K (`--thermo`), far above experiment. Rebalancing (backbone
   φ/ψ torsions for β-branched residues, aromatic cross-strand packing) is on the roadmap.
 
+## Documentation checks
+
+The documentation assets can be checked offline without compiling or
+running the Rust package. Python 3.9+ is sufficient:
+
+```bash
+python3 scripts/check_docs.py
+python3 -m unittest discover -s scripts -p 'test_*.py'
+```
+
+The check validates local inline Markdown links and quoted HTML resource
+paths outside fenced examples, rejects paths escaping the checkout, and
+parses the existing SVG resources as XML. It does not retrieve remote
+links, validate heading anchors, render figures, or validate the
+scientific content. The tests use small inert document and SVG fixtures.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
