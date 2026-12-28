@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import re
+import stat
 import sys
 from urllib.parse import unquote, urlsplit
 from xml.etree import ElementTree
@@ -15,6 +16,7 @@ INLINE = re.compile(r'\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\)')
 HTML = re.compile(r'\b(?:src|href)\s*=\s*(["\'])(.*?)\1', re.IGNORECASE)
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 SVG = "{http://www.w3.org/2000/svg}svg"
+BAD_ESCAPE = re.compile(r"%(?![0-9a-fA-F]{2})")
 
 
 def destinations(text):
@@ -40,16 +42,33 @@ def destinations(text):
 
 def resolve_local(root, document, destination):
     """Return a checked path, or None for URLs and fragment-only links."""
+    # urlsplit removes some control characters before returning the path.
+    # Reject those spellings before they can become a different name.
+    if any(ord(char) < 32 or ord(char) == 127 for char in destination):
+        raise ValueError("control character in destination")
+    if re.match(r"^[A-Za-z]:[/\\]", destination):
+        raise ValueError("absolute local path")
     url = urlsplit(destination)
     if url.scheme or url.netloc or not url.path:
         return None
-    if url.path.startswith("/"):
+    if BAD_ESCAPE.search(url.path):
+        raise ValueError("malformed percent escape")
+    decoded = unquote(url.path, errors="strict")
+    if any(ord(char) < 32 or ord(char) == 127 for char in decoded):
+        raise ValueError("control character in local path")
+    if decoded.startswith("/") or re.match(r"^[A-Za-z]:", decoded):
         raise ValueError("absolute local path")
-    path = (document.parent / unquote(url.path, errors="strict")).resolve()
+    if "\\" in decoded:
+        raise ValueError("backslash in local path")
+    path = (document.parent / decoded).resolve()
     if not path.is_relative_to(root):
         raise ValueError("path leaves repository")
-    if not path.exists():
-        raise ValueError("missing target")
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError:
+        raise ValueError("missing target") from None
+    if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
+        raise ValueError("target is not a regular file or directory")
     return path
 
 
@@ -63,8 +82,10 @@ def check(root):
         try:
             if not doc.resolve().is_relative_to(root):
                 raise ValueError("document leaves repository")
+            if not stat.S_ISREG(doc.stat().st_mode):
+                raise ValueError("document is not a regular file")
             text = doc.read_text(encoding="utf-8")
-        except (OSError, UnicodeError, ValueError) as exc:
+        except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
             errors.append(f"{doc.relative_to(root)}: {exc}")
             continue
         for number, destination in destinations(text):
@@ -81,6 +102,8 @@ def check(root):
         try:
             if not path.resolve().is_relative_to(root):
                 raise ValueError("SVG leaves repository")
+            if not stat.S_ISREG(path.stat().st_mode):
+                raise ValueError("SVG is not a regular file")
             if ElementTree.parse(path).getroot().tag != SVG:
                 raise ValueError("root is not an SVG element")
         except (OSError, ValueError, ElementTree.ParseError, RuntimeError) as exc:

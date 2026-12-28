@@ -9,6 +9,11 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - Offline documentation integrity checks for local links and SVG XML;
   six portable fixture tests. No changes to the Rust package or results.
+- Independent documentation-only CI for links, XML, fixture tests and
+  Python syntax. Decode local path escapes once, reject malformed or
+  ambiguous paths, handle symlink cycles as diagnostic failures, and
+  reject nonregular inputs without opening them. Three additional
+  fixture tests; no Rust package, figure or result changes.
 
 ## [0.4.0] — 2026-12-14
 

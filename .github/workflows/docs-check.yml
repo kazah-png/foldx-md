@@ -1,0 +1,40 @@
+name: Documentation checks
+
+on:
+  push:
+    paths:
+      - '*.md'
+      - 'docs/**'
+      - 'assets/**'
+      - 'scripts/check_docs.py'
+      - 'scripts/test_check_docs.py'
+      - '.github/workflows/docs-check.yml'
+  pull_request:
+    paths:
+      - '*.md'
+      - 'docs/**'
+      - 'assets/**'
+      - 'scripts/check_docs.py'
+      - 'scripts/test_check_docs.py'
+      - '.github/workflows/docs-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  offline-docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+      - name: Check existing links and XML
+        run: python3 scripts/check_docs.py
+      - name: Run inert documentation fixtures
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - name: Check Python syntax
+        run: python3 -m py_compile scripts/check_docs.py scripts/test_check_docs.py

@@ -233,9 +233,15 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 
 The check validates local inline Markdown links and quoted HTML resource
 paths outside fenced examples, rejects paths escaping the checkout, and
-parses the existing SVG resources as XML. It does not retrieve remote
-links, validate heading anchors, render figures, or validate the
-scientific content. The tests use small inert document and SVG fixtures.
+parses the existing SVG resources as XML. Local URL paths are decoded
+once and must have valid percent escapes; control characters, absolute
+paths, backslashes, and non-file/directory targets are rejected.
+Markdown and SVG inputs must be regular files. The independent
+Documentation checks workflow runs these offline commands for changes
+to documentation, assets, and the checker itself; it does not build
+or run the Rust package. The check does not retrieve remote links,
+validate heading anchors, render figures, or validate scientific
+content. Nine tests use small inert document and SVG fixtures.
 
 ## License
 

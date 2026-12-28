@@ -1,10 +1,11 @@
 """Portable document-checker tests using inert text and SVG fixtures."""
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
 
-from check_docs import check
+from check_docs import check, resolve_local
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
 
@@ -63,6 +64,56 @@ class DocumentationTests(unittest.TestCase):
     def test_non_utf8_document_fails(self):
         (self.root / "README.md").write_bytes(b"\xff")
         self.assertEqual(len(check(self.root)[-1]), 1)
+
+    def test_strict_percent_paths_without_double_decode(self):
+        for filename in ("literal%.txt", "literal%20.txt", "a b.txt", "ñ.txt"):
+            self.write(filename, "fixture")
+        self.write("README.md", "[One](literal%25.txt) [Two](literal%2520.txt) "
+                   "[Space](a%20b.txt) [UTF8](%C3%B1.txt) [Directory](docs/)")
+        self.assertEqual(check(self.root), (1, 5, 0, []))
+        doc = self.root / "README.md"
+        for destination in ("literal%.txt", "literal%2.txt", "literal%GG.txt",
+                            "%FF.txt", "a%00b.txt", "a%09b.txt", "a%7Fb.txt",
+                            "%2Fmissing", "%43%3A/foo", "C:/foo", r"C:\foo",
+                            "docs%5Cfile", "a\tb.txt"):
+            with self.subTest(destination=destination):
+                with self.assertRaises((UnicodeError, ValueError)):
+                    resolve_local(self.root.resolve(), doc, destination)
+
+    def test_document_and_resource_symlinks_stay_inside_checkout(self):
+        self.write("docs/inside.md", "fixture")
+        self.write("assets/inside.svg", SVG)
+        outside = Path(self.temp.name) / "outside.md"
+        outside.write_text("fixture", encoding="utf-8")
+        root = self.root
+        try:
+            (root / "inside.md").symlink_to(root / "docs/inside.md")
+            (root / "outside.md").symlink_to(outside)
+            (root / "docs/cycle.md").symlink_to("cycle.md")
+            (root / "assets/cycle.svg").symlink_to("cycle.svg")
+        except (NotImplementedError, OSError):
+            self.skipTest("symlinks unavailable")
+        self.write("README.md", "[Inside](inside.md) [Outside](outside.md) "
+                   "[Cycle](docs/cycle.md) [SVG](assets/inside.svg)")
+        docs, links, images, errors = check(root)
+        self.assertEqual((docs, links, images), (5, 2, 2))
+        self.assertEqual(len(errors), 5)
+        self.assertTrue(any("document leaves repository" in error for error in errors))
+        self.assertTrue(any("path leaves repository" in error for error in errors))
+        self.assertTrue(any("assets/cycle.svg:" in error for error in errors))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes unavailable")
+    def test_nonregular_files_are_rejected_without_opening(self):
+        os.mkfifo(self.root / "docs/pipe.md")
+        os.mkfifo(self.root / "assets/pipe.svg")
+        os.mkfifo(self.root / "pipe.txt")
+        self.write("README.md", "[Pipe](pipe.txt)")
+        docs, links, images, errors = check(self.root)
+        self.assertEqual((docs, links, images), (2, 0, 1))
+        self.assertEqual(len(errors), 3)
+        self.assertTrue(any("document is not a regular file" in error for error in errors))
+        self.assertTrue(any("SVG is not a regular file" in error for error in errors))
+        self.assertTrue(any("target is not a regular file or directory" in error for error in errors))
 
 
 if __name__ == "__main__":
