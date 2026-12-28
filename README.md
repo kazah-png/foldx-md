@@ -237,7 +237,8 @@ parses the existing SVG resources as XML. Local URL paths are decoded
 once and must have valid percent escapes; control characters, absolute
 paths, backslashes, and non-file/directory targets are rejected.
 Markdown and SVG inputs must be regular files. The independent
-Documentation checks workflow runs these offline commands for changes
+Documentation checks workflow uses Python 3.12 on Ubuntu 24.04 and
+runs these offline commands for changes
 to documentation, assets, and the checker itself; it does not build
 or run the Rust package. The check does not retrieve remote links,
 validate heading anchors, render figures, or validate scientific

@@ -15,6 +15,12 @@ All notable changes to this project are documented here. The format follows
   reject nonregular inputs without opening them. Three additional
   fixture tests; no Rust package, figure or result changes.
 
+### Fixed
+- Pin the documentation workflow to Ubuntu 24.04 and Python 3.12:
+  run 52238177988 could not provision Python 3.9 on Ubuntu 26.04,
+  before the first documentation check. The same offline commands
+  pass locally on Python 3.12.16.
+
 ## [0.4.0] — 2026-12-14
 
 ### Added
