@@ -236,13 +236,20 @@ paths outside fenced examples, rejects paths escaping the checkout, and
 parses the existing SVG resources as XML. Local URL paths are decoded
 once and must have valid percent escapes; control characters, absolute
 paths, backslashes, and non-file/directory targets are rejected.
-Markdown and SVG inputs must be regular files. The independent
+Markdown and SVG inputs must be regular files. Each resource is read
+through one checked descriptor, with nonblocking/no-follow flags where
+available, a bound based on the observed size, and identity, extent and
+timestamp comparison before and after the read. In-checkout symlinks
+remain valid if their resolved target stays unchanged. These observations
+detect ordinary concurrent edits or replacement; they are not an atomic
+filesystem snapshot. The independent
 Documentation checks workflow uses Python 3.12 on Ubuntu 24.04 and
 runs these offline commands for changes
 to documentation, assets, and the checker itself; it does not build
 or run the Rust package. The check does not retrieve remote links,
 validate heading anchors, render figures, or validate scientific
-content. Nine tests use small inert document and SVG fixtures.
+content. Fourteen tests use inert document and SVG fixtures, including
+partial reads and filesystem replacement cases where supported.
 
 ## License
 

@@ -16,6 +16,11 @@ All notable changes to this project are documented here. The format follows
   fixture tests; no Rust package, figure or result changes.
 
 ### Fixed
+- Read Markdown and SVG resources through one checked regular-file
+  descriptor. Bound the read by the observed extent and compare resolution
+  and metadata before accepting it; reject substitution and incomplete
+  reads rather than parsing a different resource. Five additional inert
+  filesystem fixtures. No Rust package, model, figures or result changes.
 - Pin the documentation workflow to Ubuntu 24.04 and Python 3.12:
   run 52238177988 could not provision Python 3.9 on Ubuntu 26.04,
   before the first documentation check. The same offline commands

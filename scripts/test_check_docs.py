@@ -2,10 +2,13 @@
 
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from check_docs import check, resolve_local
+from check_docs import check, read_resource, resolve_local
 
 SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>'
 
@@ -114,6 +117,123 @@ class DocumentationTests(unittest.TestCase):
         self.assertTrue(any("document is not a regular file" in error for error in errors))
         self.assertTrue(any("SVG is not a regular file" in error for error in errors))
         self.assertTrue(any("target is not a regular file or directory" in error for error in errors))
+
+    def test_partial_reads_clean_eof_and_closed_descriptor(self):
+        for raw in (b"", b"fixture", b"fixture" * 10000):
+            path = self.root / "README.md"
+            path.write_bytes(raw)
+            real_read = os.read
+            seen = []
+            def fragmented(fd, count):
+                seen.append(fd)
+                return real_read(fd, min(count, 7))
+            with patch("check_docs.os.read", side_effect=fragmented):
+                self.assertEqual(read_resource(self.root, path, "document"), raw)
+            self.assertTrue(seen)
+            with self.assertRaises(OSError):
+                os.fstat(seen[0])
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_replacement_before_open_rejects_even_identical_bytes(self):
+        self.write("README.md", "fixture")
+        path = self.root / "README.md"
+        replacement = self.root / "replacement"
+        replacement.write_bytes(path.read_bytes())
+        real_open = os.open
+        seen = []
+        def substitute(name, flags):
+            os.replace(replacement, path)
+            fd = real_open(name, flags)
+            seen.append(fd)
+            return fd
+        with patch("check_docs.os.open", side_effect=substitute):
+            self.assertEqual(len(check(self.root)[-1]), 1)
+        self.assertEqual(path.read_bytes(), b"fixture")
+        with self.assertRaises(OSError):
+            os.fstat(seen[0])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo") and hasattr(os, "O_NONBLOCK"),
+                         "nonblocking named pipes unavailable")
+    def test_fifo_substitution_before_open_does_not_block(self):
+        self.write("README.md", "fixture")
+        script = """
+import os
+from pathlib import Path
+import sys
+from unittest.mock import patch
+from check_docs import check
+root = Path(sys.argv[1])
+real_open = os.open
+def substitute(name, flags):
+    name.unlink()
+    os.mkfifo(name)
+    return real_open(name, flags)
+with patch("check_docs.os.open", side_effect=substitute):
+    errors = check(root)[-1]
+assert len(errors) == 1 and "changed before read" in errors[0], errors
+"""
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(self.root)],
+            cwd=Path(__file__).resolve().parent, timeout=5,
+            capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(os.name == "posix", "open-file mutation fixture requires POSIX")
+    def test_mid_read_growth_truncation_unlink_and_replacement(self):
+        real_read = os.read
+        for action in ("grow", "truncate", "unlink", "replace"):
+            for name in ("README.md", "assets/fixture.svg"):
+                with self.subTest(action=action, name=name):
+                    self.write(name, SVG if name.endswith(".svg") else "fixture")
+                    path = self.root / name
+                    raw = path.read_bytes()
+                    opened = []
+                    def mutate(fd, count):
+                        value = real_read(fd, min(count, 1))
+                        if not opened:
+                            opened.append(fd)
+                            if action == "grow":
+                                with path.open("ab") as out:
+                                    out.write(b"!")
+                            elif action == "truncate":
+                                path.write_bytes(raw[:1])
+                            elif action == "unlink":
+                                path.unlink()
+                            else:
+                                replacement = self.root / "replacement"
+                                replacement.write_bytes(raw)
+                                os.replace(replacement, path)
+                        return value
+                    with patch("check_docs.os.read", side_effect=mutate):
+                        with self.assertRaises((ValueError, FileNotFoundError)):
+                            read_resource(self.root, path, "resource")
+                    with self.assertRaises(OSError):
+                        os.fstat(opened[0])
+                    path.unlink(missing_ok=True)
+
+    def test_symlink_retargeting_during_read_is_diagnosed(self):
+        self.write("docs/a.md", "first")
+        self.write("docs/b.md", "other")
+        link = self.root / "README.md"
+        try:
+            link.symlink_to(self.root / "docs/a.md")
+        except (NotImplementedError, OSError):
+            self.skipTest("symlinks unavailable")
+        real_read = os.read
+        started = []
+        def retarget(fd, count):
+            if not started:
+                started.append(fd)
+                link.unlink()
+                link.symlink_to(self.root / "docs/b.md")
+            return real_read(fd, count)
+        with patch("check_docs.os.read", side_effect=retarget):
+            with self.assertRaisesRegex(ValueError, "changed during read"):
+                read_resource(self.root, link, "document")
+        with self.assertRaises(OSError):
+            os.fstat(started[0])
+        self.assertEqual(link.read_text(), "other")
+        self.assertEqual((self.root / "docs/a.md").read_text(), "first")
 
 
 if __name__ == "__main__":

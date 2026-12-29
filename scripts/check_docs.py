@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline check of local Markdown links and existing SVG XML resources."""
 
+import os
 from pathlib import Path
 import re
 import stat
@@ -72,6 +73,50 @@ def resolve_local(root, document, destination):
     return path
 
 
+def signature(info):
+    # Exclude atime because the check itself may update it.
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_resource(root, path, label):
+    """Read an observed regular resource via one descriptor.
+
+    Existing links to paths inside the checkout remain accepted. Check
+    resolution and metadata before and after the read; this is a best-effort
+    consistency check, not an atomic filesystem snapshot.
+    """
+    resolved = path.resolve(strict=True)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"{label} leaves repository")
+    initial = resolved.lstat()
+    if not stat.S_ISREG(initial.st_mode):
+        raise ValueError(f"{label} is not a regular file")
+    observed = signature(initial)
+    flags = os.O_RDONLY
+    for name in ("O_BINARY", "O_CLOEXEC", "O_NONBLOCK", "O_NOFOLLOW"):
+        flags |= getattr(os, name, 0)
+    fd = os.open(resolved, flags)
+    try:
+        if signature(os.fstat(fd)) != observed:
+            raise ValueError(f"{label} changed before read")
+        # Bound reads by the observed extent plus one byte to detect growth.
+        data = bytearray()
+        while len(data) <= initial.st_size:
+            chunk = os.read(fd, min(65536, initial.st_size + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+        if (len(data) != initial.st_size
+                or signature(os.fstat(fd)) != observed
+                or path.resolve(strict=True) != resolved
+                or signature(resolved.lstat()) != observed):
+            raise ValueError(f"{label} changed during read")
+        return bytes(data)
+    finally:
+        os.close(fd)
+
+
 def check(root):
     root = root.resolve()
     documents = sorted(root.glob("*.md")) + sorted((root / "docs").rglob("*.md"))
@@ -80,11 +125,7 @@ def check(root):
     links = 0
     for doc in documents:
         try:
-            if not doc.resolve().is_relative_to(root):
-                raise ValueError("document leaves repository")
-            if not stat.S_ISREG(doc.stat().st_mode):
-                raise ValueError("document is not a regular file")
-            text = doc.read_text(encoding="utf-8")
+            text = read_resource(root, doc, "document").decode("utf-8")
         except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
             errors.append(f"{doc.relative_to(root)}: {exc}")
             continue
@@ -100,11 +141,7 @@ def check(root):
                 errors.append(f"{doc.relative_to(root)}:{number}: {destination}: {exc}")
     for path in sorted(svgs):
         try:
-            if not path.resolve().is_relative_to(root):
-                raise ValueError("SVG leaves repository")
-            if not stat.S_ISREG(path.stat().st_mode):
-                raise ValueError("SVG is not a regular file")
-            if ElementTree.parse(path).getroot().tag != SVG:
+            if ElementTree.fromstring(read_resource(root, path, "SVG")).tag != SVG:
                 raise ValueError("root is not an SVG element")
         except (OSError, ValueError, ElementTree.ParseError, RuntimeError) as exc:
             errors.append(f"{path.relative_to(root)}: {exc}")
