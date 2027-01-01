@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline check of local Markdown links and existing SVG XML resources."""
+"""Offline check of local inline/reference links and existing SVG XML resources."""
 
 import os
 from pathlib import Path
@@ -11,9 +11,15 @@ from xml.etree import ElementTree
 
 
 ROOT = Path(__file__).resolve().parents[1]
-# The repository uses inline Markdown links and quoted HTML image attributes.
-# This intentionally is not a full Markdown or external-link validator.
+# Check inline links, single-line reference declarations and quoted HTML
+# attributes. This is intentionally not a full Markdown or external-link parser.
 INLINE = re.compile(r'\]\((?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\)')
+# A definition is checked once at its declaration, regardless of how many
+# references use it. Titles are optional and not local-path candidates.
+REFERENCE = re.compile(
+    r'^ {0,3}\[(?!\^)(?:\\.|[^\]\\])+\]:[ \t]*(?:<([^>]+)>|([^\s<>]+))'
+    r'(?:[ \t]+(?:"[^"]*"|\'[^\']*\'|\([^)]*\)))?[ \t]*$'
+)
 HTML = re.compile(r'\b(?:src|href)\s*=\s*(["\'])(.*?)\1', re.IGNORECASE)
 FENCE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 SVG = "{http://www.w3.org/2000/svg}svg"
@@ -34,6 +40,11 @@ def destinations(text):
                 fence = None
                 continue
         if fence is not None:
+            continue
+        reference = REFERENCE.match(line)
+        if reference:
+            yield number, reference.group(1) or reference.group(2)
+            # Do not interpret links or HTML embedded in a reference title.
             continue
         for match in INLINE.finditer(line):
             yield number, match.group(1) or match.group(2)

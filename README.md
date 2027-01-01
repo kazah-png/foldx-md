@@ -231,9 +231,13 @@ python3 scripts/check_docs.py
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
 
-The check validates local inline Markdown links and quoted HTML resource
-paths outside fenced examples, rejects paths escaping the checkout, and
-parses the existing SVG resources as XML. Local URL paths are decoded
+The check validates local inline Markdown links, single-line reference
+declarations, and quoted HTML resource paths outside fenced examples.
+Reference declarations are checked once at their definition (even when
+unused or referenced multiple times); quoted/parenthesized titles are
+not destinations, and footnote definitions are excluded. Multiline
+definitions and label resolution are not parsed. It rejects paths
+escaping the checkout and parses the existing SVG resources as XML. Local URL paths are decoded
 once and must have valid percent escapes; control characters, absolute
 paths, backslashes, and non-file/directory targets are rejected.
 Markdown and SVG inputs must be regular files. Each resource is read
@@ -248,8 +252,9 @@ runs these offline commands for changes
 to documentation, assets, and the checker itself; it does not build
 or run the Rust package. The check does not retrieve remote links,
 validate heading anchors, render figures, or validate scientific
-content. Fourteen tests use inert document and SVG fixtures, including
-partial reads and filesystem replacement cases where supported.
+content. Sixteen tests use inert document and SVG fixtures, including
+reference declarations, partial reads and filesystem replacement cases
+where supported.
 
 ## License
 

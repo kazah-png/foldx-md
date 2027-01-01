@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Check single-line Markdown reference destinations at their declaration,
+  with the same offline path and SVG validation as inline links. Two
+  additional inert fixtures; no Rust package, figure or result changes.
 - Offline documentation integrity checks for local links and SVG XML;
   six portable fixture tests. No changes to the Rust package or results.
 - Independent documentation-only CI for links, XML, fixture tests and

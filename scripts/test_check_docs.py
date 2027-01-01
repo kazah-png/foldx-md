@@ -40,6 +40,47 @@ class DocumentationTests(unittest.TestCase):
                    '```\n<img src="missing">\n```\n[Mail](mailto:test@example.invalid)')
         self.assertEqual(check(self.root), (1, 0, 0, []))
 
+    def test_reference_declarations_count_once_and_discover_svg(self):
+        self.write("README.md", "[Intro][page] [Again][page] ![Figure][art]\n"
+                   '[page]: docs/a.md#heading "Page"\n'
+                   " [art]: <figures/a space.svg> 'Figure'\n"
+                   "  [unused]: docs/ (Directory)\n"
+                   "   [escaped\\] label]: docs/a.md\n"
+                   "[remote]: https://example.invalid/a\n"
+                   "[anchor]: #heading\n"
+                   "[external]: //example.invalid/a\n"
+                   "[^1]: ordinary footnote text")
+        self.write("docs/a.md", "[back]: ../README.md\n"
+                   "[title]: ../README.md 'literal [example](missing)'")
+        self.write("figures/a space.svg", SVG)
+        self.assertEqual(check(self.root), (2, 6, 1, []))
+
+    def test_invalid_reference_paths_report_declaration_lines(self):
+        self.write("README.md", "[one][a] [two][a]\n"
+                   "[a]: docs/missing.md\n"
+                   "[b]: ../escape.txt\n"
+                   "[c]: %FF.txt\n"
+                   "[d]: /absolute.txt\n"
+                   "[e]: assets/bad.svg\n"
+                   "[f]: <assets/bad space.svg>\n"
+                   "[g]: docs/\n"
+                   "~~~md\n[ignored]: no-file\n~~~\n"
+                   "```\n[ignored]: another-file\n```\n"
+                   "    [indented]: not-checked\n"
+                   "[^note]: not-a-link")
+        self.write("assets/bad.svg", "<root/>")
+        self.write("assets/bad space.svg", "<svg")
+        docs, links, images, errors = check(self.root)
+        self.assertEqual((docs, links, images), (1, 3, 2))
+        self.assertEqual(len(errors), 6)
+        for line, reason in ((2, "missing target"), (3, "path leaves repository"),
+                             (4, "decode"), (5, "absolute local path")):
+            self.assertTrue(any(f"README.md:{line}:" in error and reason in error
+                                for error in errors), errors)
+        self.assertTrue(any("assets/bad.svg: root is not an SVG element" in error
+                            for error in errors))
+        self.assertTrue(any("assets/bad space.svg:" in error for error in errors))
+
     def test_encoded_paths_and_html_quotes(self):
         self.write("assets/a b.svg", SVG)
         self.write("README.md", "![a](assets/a%20b.svg)\n<img src='assets/a b.svg'>")
