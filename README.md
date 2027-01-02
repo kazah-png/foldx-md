@@ -228,8 +228,16 @@ running the Rust package. Python 3.9+ is sufficient:
 
 ```bash
 python3 scripts/check_docs.py
+python3 scripts/check_docs.py --json
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
+
+The optional JSON output is a single schema-1 object with integer fields
+`markdown_files`, `local_links` and `svg_resources`. It reports the same
+counts as the default human-readable output with no filenames or document
+contents. On failed checks the JSON mode writes no stdout, keeps the
+diagnostics on stderr and returns exit status 1 (the default text mode
+retains its summary even on failure). Argument errors return status 2.
 
 The check validates local inline Markdown links, single-line reference
 declarations, and quoted HTML resource paths outside fenced examples.

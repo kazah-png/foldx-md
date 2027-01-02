@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Offline check of local inline/reference links and existing SVG XML resources."""
 
+import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -159,11 +161,22 @@ def check(root):
     return len(documents), links, len(svgs), errors
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--json", action="store_true",
+                        help="report successful offline check counts as JSON")
+    args = parser.parse_args(argv)
     documents, links, images, errors = check(ROOT)
     for error in errors:
         print(error, file=sys.stderr)
-    print(f"{documents} Markdown files, {links} local links, {images} SVG resources checked.")
+    if args.json:
+        # A partial inventory is not a successful check. Preserve diagnostics
+        # on stderr and publish no JSON on failure.
+        if not errors:
+            print(json.dumps({"schema": 1, "markdown_files": documents,
+                              "local_links": links, "svg_resources": images}))
+    else:
+        print(f"{documents} Markdown files, {links} local links, {images} SVG resources checked.")
     return int(bool(errors))
 
 

@@ -7,6 +7,9 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- Emit a schema-1 JSON count report from the offline documentation checker
+  only after every check succeeds. Keep the text summary and diagnostics;
+  three CLI fixture tests. No Rust package, figure or result changes.
 - Check single-line Markdown reference destinations at their declaration,
   with the same offline path and SVG validation as inline links. Two
   additional inert fixtures; no Rust package, figure or result changes.

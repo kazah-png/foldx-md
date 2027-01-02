@@ -1,5 +1,6 @@
 """Portable document-checker tests using inert text and SVG fixtures."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -26,6 +27,58 @@ class DocumentationTests(unittest.TestCase):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(data, encoding="utf-8")
+
+    def run_cli(self, *args):
+        # Exercise the actual entry point against only the inert fixture root.
+        source = Path(__file__).with_name("check_docs.py")
+        target = self.root / "scripts" / source.name
+        target.parent.mkdir(exist_ok=True)
+        target.write_bytes(source.read_bytes())
+        return subprocess.run([sys.executable, "-B", str(target), *args],
+                              capture_output=True, text=True, timeout=5)
+
+    def test_cli_json_success_and_legacy_summary(self):
+        self.write("README.md", "[A](docs/a.md) [Again][page]\n"
+                   "[page]: docs/a.md\n![Image](assets/icon.svg)")
+        self.write("docs/a.md", "[Home](../README.md)")
+        self.write("assets/icon.svg", SVG)
+        expected = {"schema": 1, "markdown_files": 2, "local_links": 4,
+                    "svg_resources": 1}
+        # Repeated runs have the same schema and ordering.
+        first = self.run_cli("--json")
+        second = self.run_cli("--json")
+        self.assertEqual((first.returncode, second.returncode), (0, 0))
+        self.assertEqual(first.stderr + second.stderr, "")
+        self.assertEqual(first.stdout, second.stdout)
+        self.assertEqual(json.loads(first.stdout), expected)
+        legacy = self.run_cli()
+        self.assertEqual((legacy.returncode, legacy.stderr), (0, ""))
+        self.assertEqual(legacy.stdout,
+                         "2 Markdown files, 4 local links, 1 SVG resources checked.\n")
+
+    def test_cli_json_has_no_partial_report_on_failure(self):
+        self.write("README.md", "[Valid](docs/a.md) [Absent](missing.md)")
+        self.write("docs/a.md", "fixture")
+        self.write("assets/z.svg", "<document/>")
+        report = self.run_cli("--json")
+        self.assertEqual((report.returncode, report.stdout), (1, ""))
+        self.assertIn("missing target", report.stderr)
+        self.assertIn("root is not an SVG element", report.stderr)
+        legacy = self.run_cli()
+        self.assertEqual(legacy.returncode, 1)
+        self.assertEqual(legacy.stderr, report.stderr)
+        self.assertEqual(legacy.stdout,
+                         "2 Markdown files, 1 local links, 1 SVG resources checked.\n")
+
+    def test_cli_empty_checkout_and_invalid_arguments(self):
+        empty = self.run_cli("--json")
+        self.assertEqual((empty.returncode, empty.stderr), (0, ""))
+        self.assertEqual(json.loads(empty.stdout),
+                         {"schema": 1, "markdown_files": 0, "local_links": 0,
+                          "svg_resources": 0})
+        invalid = self.run_cli("--json", "--unknown")
+        self.assertEqual((invalid.returncode, invalid.stdout), (2, ""))
+        self.assertIn("unrecognized arguments", invalid.stderr)
 
     def test_existing_relative_links_and_svg(self):
         self.write("README.md", '[Doc](docs/a.md#heading)\n<img src="assets/a.svg">')
